@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 /// that draws with AppKit, SwiftUI or Mac Catalyst is listed with what it would need.
 enum MacAppsFeature {
     static let key = "henge.macApps"
+    /// On until turned off in Settings: Home shows its button.
+    static let defaultOn = true
 }
 
 struct MacApp: Identifiable, Hashable {

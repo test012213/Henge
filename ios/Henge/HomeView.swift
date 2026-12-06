@@ -12,7 +12,7 @@ struct HomeView: View {
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
     @State private var showMacApps = false
-    @AppStorage(MacAppsFeature.key) private var macApps = false
+    @AppStorage(MacAppsFeature.key) private var macApps = MacAppsFeature.defaultOn
 
     /// The Mac on show: the one picked, or the one used last.
     /// Linux and Windows machines have their own tabs (LinuxView, WindowsView).
@@ -48,6 +48,12 @@ struct HomeView: View {
             .navigationTitle("Henge")
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .toolbar {
+                if macApps {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { showMacApps = true } label: { Image(systemName: "macwindow") }
+                            .accessibilityLabel("Mac Apps")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Button("Install macOS…") { tab = .install }

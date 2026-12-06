@@ -15,8 +15,11 @@ struct MacOSRelease: Identifiable, Hashable {
     /// The builds offered, oldest first. Apple's catalog (mesu.apple.com) only lists the newest;
     /// these are the same images from Apple's CDN, and Apple still signs them for virtual Macs.
     static let all: [MacOSRelease] = [
-        /* macOS Monterey 12.6 (21G115, 2022FallFCS/fullrestores/012-40537/0EC7C669-13E9-49FB-BD64-9EECC1D174B2) installs and boots,
-           but its GPU driver (protocol 0x1f) never starts WindowServer's GPU work under Henge yet: not offered until it does. */
+        /* Monterey installs and boots; since f512e8d (SCTLR_EL1's ITD and SED) it gets past the spin on its way to user
+           mode and reaches Setup. Whether its GPU driver (protocol 0x1f) draws the desktop is still to be seen on a device. */
+        MacOSRelease(id: "21G115", name: "macOS Monterey 12.6",
+                     url: URL(string: "https://updates.cdn-apple.com/2022FallFCS/fullrestores/012-40537/0EC7C669-13E9-49FB-BD64-9EECC1D174B2/UniversalMac_12.6_21G115_Restore.ipsw")!,
+                     bytes: 13_430 << 20, note: "Experimental: installs and boots, but its desktop may never appear. Try Ventura if it stays dark."),
         MacOSRelease(id: "22G120", name: "macOS Ventura 13.6",
                      url: URL(string: "https://updates.cdn-apple.com/2023FallFCS/fullrestores/042-55833/C0830847-A2F8-458F-B680-967991820931/UniversalMac_13.6_22G120_Restore.ipsw")!,
                      bytes: 12_297 << 20, note: "The smallest download (and about 35 GB in all), for devices short on storage.", macBytes: 23 << 30),

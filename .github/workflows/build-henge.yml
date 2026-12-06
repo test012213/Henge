@@ -89,6 +89,20 @@ jobs:
         working-directory: Henge
         run: zsh ios/scripts/fetch_deps.sh
 
+      # Windows machines start from EDK2's UEFI firmware (under 2 MB gzipped);
+      # without it the app's Windows tab says it cannot start one.
+      - name: Fetch the UEFI firmware
+        working-directory: Henge
+        run: zsh ios/scripts/fetch_uefi.sh
+
+      # UTM's virglrenderer, ANGLE and dxmt frameworks (SHA-256 checked): Windows'
+      # Direct3D 11 and Linux's 3D. Loaded at run time, so a failure here only
+      # leaves guests a 2D display; it doesn't stop the build.
+      - name: Fetch the GPU frameworks
+        working-directory: Henge
+        continue-on-error: true
+        run: zsh ios/scripts/fetch_virgl.sh
+
       - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)
         working-directory: Henge
         run: zsh tools/build_ios_restore.sh

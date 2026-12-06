@@ -19,7 +19,7 @@ struct SettingsView: View {
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
-    @AppStorage(MacAppsFeature.key) private var macApps = false
+    @AppStorage(MacAppsFeature.key) private var macApps = MacAppsFeature.defaultOn
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -163,7 +163,7 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Mac Apps") {
                     Toggle("Mac apps without macOS", isOn: $macApps)
-                    Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Programs without windows run today; apps with windows don't yet. Experimental.")
+                    Text("Bring in a .dmg or an .app (the window button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Programs without windows run, and some AppKit apps open their windows (Chromium and Electron apps, Qt apps, SDL games); SwiftUI and Mac Catalyst apps don't yet. Experimental.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
