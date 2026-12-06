@@ -11,9 +11,13 @@ struct BootDisplay: View {
     let role: DisplayTargetSelection.Role
     /// The id this view's layer connects to the router under.
     var surface = UUID()
+    /// What shows before the machine has drawn anything.
+    var logo = "apple.logo"
 
     @State private var image: CGImage?
     @State private var gpuLive = false
+    /// Linux drawing with the GPU: its frames are in a surface LinuxScreen shows, with nothing to copy here.
+    @State private var linuxSurface = false
     @State private var stopped = false
     @AppStorage("henge.matchScreenColors") private var matchScreenColors = true
     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
@@ -22,16 +26,18 @@ struct BootDisplay: View {
         ZStack {
             Color.black
             if !stopped {
-                if !gpuLive {
+                if linuxSurface {
+                    LinuxScreen()
+                } else if !gpuLive {
                     if let image {
                         Image(decorative: image, scale: 1).resizable().interpolation(.medium).aspectRatio(contentMode: .fit)
                         if image.height > image.width {
-                            Image(systemName: "apple.logo")
+                            Image(systemName: logo)
                                 .font(.system(size: 44))
                                 .foregroundStyle(.white)
                         }
                     } else {
-                        Image(systemName: "apple.logo")
+                        Image(systemName: logo)
                             .font(.system(size: 44))
                             .foregroundStyle(.white)
                     }
@@ -45,26 +51,45 @@ struct BootDisplay: View {
             var generation = henge_vm_generation()
             // Keep watching the lifecycle after the GPU takes over. Removing
             // GPUScreen clears its last frame on both device and external screens.
+            // Linux's virtio-gpu says when its picture changes: then look 30 times a second, and copy
+            // only a frame that may differ. Otherwise (the Mac's boot framebuffer) 10 times a second.
+            var seen: UInt64 = 0
             while !Task.isCancelled {
                 let next = henge_vm_generation(), state = henge_vm_state()
                 if next != generation {
                     generation = next
                     gpuLive = false
+                    linuxSurface = false
                     image = nil
+                    seen = 0
                 }
+                var changes: UInt64 = 0
                 if state == 2 || state == 3 {
                     stopped = true
                     image = nil
                     gpuLive = false
+                    linuxSurface = false
                 } else {
                     stopped = false
                     if !gpuLive && henge_vm_gpu_frames() > 0 {
                         gpuLive = true
                         image = nil
                     }
-                    if !gpuLive { image = Self.snapshot() ?? image }
+                    if !gpuLive && !linuxSurface, let raw = henge_vm_linux_surface() {
+                        Unmanaged<AnyObject>.fromOpaque(raw).release()
+                        linuxSurface = true
+                        image = nil
+                        HengeLog.log("display", "Linux draws with the GPU: showing its surface")
+                    }
+                    if !gpuLive && !linuxSurface {
+                        changes = henge_vm_display_changes()
+                        if changes == 0 || changes != seen || image == nil {
+                            seen = changes
+                            image = Self.snapshot() ?? image
+                        }
+                    }
                 }
-                try? await Task.sleep(nanoseconds: gpuLive ? 250_000_000 : 100_000_000)
+                try? await Task.sleep(nanoseconds: gpuLive || linuxSurface ? 250_000_000 : changes == 0 ? 100_000_000 : 33_000_000)
             }
         }
     }

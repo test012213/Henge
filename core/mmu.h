@@ -55,8 +55,22 @@ static inline uint32_t hv_ijc_key(uint64_t va, uint64_t salt) {
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid);
 /* TTBR0 changed: use the new address space's user entries. */
 void hv_ijc_switch(HvCpu *cpu);
+/* What tells one user address space from another: TTBR0 with its ASID, or, with ASIDs in TTBR1 (TCR_EL1.A1), TTBR0's
+   table with TTBR1's ASID; 0 when there is none (cpu->user_parked). The TLB's put-aside entries are kept under it. */
+uint64_t hv_user_key(const HvCpu *cpu);
+/* TTBR1 went from one top-level table to another. 1: the kernel entries that the two tables translate alike
+   (every address under a top-level entry they share) were kept, and the rest dropped. 0: nothing was done,
+   and the caller empties the TLB (tables this cannot compare, or an entry seen to differ for the first time). */
+int hv_tlb_switch_kernel(HvCpu *cpu, uint64_t old, uint64_t now);
+/* TTBR0 was just written, with ASIDs in TTBR1: whether its top-level table is empty (sets cpu->user_parked). */
+void hv_user_park_check(HvCpu *cpu);
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid); /* asid -1: every address space */
 void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid);
+/* A TLBI by VA in the kernel half: if entries here were filled from a block mapping that holds va, all of
+   them go (every kernel entry, if which blocks is no longer known). To call before the page's own flush. */
+void hv_tlb_drop_kernel_block(HvCpu *cpu, uint64_t va);
+/* log2 of the page size the guest's translation regime uses for va (TCR_EL1.TG0 or TG1). */
+int hv_mmu_granule_bits(const HvCpu *cpu, uint64_t va);
 int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */

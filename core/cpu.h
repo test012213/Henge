@@ -12,10 +12,10 @@ enum HvHaltReason {
 };
 
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
-   VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
-   translated code checks "same page, and the access ends in it" for any access
-   of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
-   be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
+   VA of the page (HV_TLB_PAGE_BITS: 16 KB, or 4 KB for Linux). The read and
+   write tags are that minus HV_TLB_ADJ, so translated code checks "same page,
+   and the access ends in it" for any access of up to 16 bytes with one
+   subtract and shift: VA - tag = offset + 15 must be below the page size. (An access in a page's last 15 bytes takes the slow path.)
    Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
@@ -30,7 +30,13 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
     return page_va ^ ((uint64_t)addend >> 20 | (uint64_t)addend << 44);
 }
 
-#define HV_TLB_PAGE_BITS 14
+/* The TLB's page: 16 KB (14) for xnu, which maps everything in 16 KB pages; 4 KB (12) for
+   a Linux guest, whose 4 KB pages a 16 KB entry cannot hold (each access would take the slow
+   path). Chosen once per process, before the machine is made (hv_set_tlb_page_bits), and
+   baked into translated code. */
+extern int hv_tlb_page_bits;
+#define HV_TLB_PAGE_BITS hv_tlb_page_bits
+void hv_set_tlb_page_bits(int bits);
 #define HV_TLB_ADJ 15
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 #define HV_TLB_BITS 14 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB) */
@@ -171,6 +177,20 @@ typedef struct HvCpu {
     _Atomic int halted;      /* HvHaltReason; published across CPU and UI threads */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    /* With ASIDs in TTBR1 (TCR_EL1.A1, as Linux has them): TTBR0 points at a top-level table with nothing in it,
+       which is where Linux leaves it between one process and the next. No user address space then (hv_user_key 0). */
+    int user_parked;
+    uint32_t tlb_epoch_seen; /* the machine's tlb_epoch this CPU last emptied its TLB for */
+    /* Kernel tables that change with the process (Windows: each process's top-level table has its own
+       kernel half, the same as every other's but for a few entries; hv_tlb_switch_kernel). kpriv is those
+       entries, by index into a 512-entry top-level table, as this CPU has seen them differ. Kernel TLB
+       entries filled under them since the last switch are in kpriv_fills (more than the list holds: a
+       whole flush), and kpriv_exec says one of them could be run from. */
+#define HV_KPRIV_FILLS 1024
+    uint64_t kpriv[8];
+    uint16_t kpriv_fills[HV_KPRIV_FILLS];
+    uint32_t nkpriv_fills;
+    int kpriv_exec;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
@@ -289,6 +309,7 @@ enum {
 #define HV_PSTATE_I      (1u << 7)
 #define HV_PSTATE_F      (1u << 6)
 #define HV_PSTATE_PAN    (1u << 22)
+#define HV_PSTATE_SS     (1u << 21) /* software step: active-not-pending (with MDSCR_EL1.SS, at EL0) */
 
 /* Which TLB table accesses at this EL use (EL0 for LDTR/STTR). */
 static inline int hv_tlb_table(const HvCpu *cpu, int el) {

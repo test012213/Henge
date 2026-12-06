@@ -898,7 +898,10 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t size = insn >> 30;
     int rn = (insn >> 5) & 0x1f, rt = insn & 0x1f, rs = (insn >> 16) & 0x1f;
     int load = (insn >> 22) & 1;
-    if (!load && (rs == 31 || rs == rt || rs == rn)) { /* the status register is the CAS's compare value: keep these in C */
+    /* The status register is the CAS's compare value: keep these in C. So is an LDXR into XZR (Chromium's
+       "ldaxrb wzr" before a "stlxrb" that sets a bit): the value it saw comes from rt, and XZR reads 0, so the
+       STXR's compare would never match and the loop would spin for ever. */
+    if ((!load && (rs == 31 || rs == rt || rs == rn)) || (load && rt == 31)) {
         put_helper(e, pc, insn, HV_OP_MEM);
         return;
     }
@@ -1072,11 +1075,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
     put(e, SUB_X(U, addr, U));
     if (op.align && op.bytes > 1) {
-        /* and U, U, #~(0x3fff & ~(bytes-1)) after taking the adjustment back off:
-           zero only if same page and aligned */
-        uint32_t k = __builtin_ctz(op.bytes);
+        /* and U, U, #~(page mask & ~(bytes-1)) after taking the adjustment back off:
+           zero only if same page and aligned. The mask is 64 - P + k ones from bit P
+           round to bit k - 1: immr 64 - P, imms 63 - P + k. */
+        uint32_t k = __builtin_ctz(op.bytes), pb = (uint32_t)HV_TLB_PAGE_BITS;
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | U << 5 | U); /* sub U, U, #ADJ */
-        put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | U << 5 | U);
+        put(e, 0x92400000u | (64u - pb) << 16 | (63u - pb + k) << 10 | U << 5 | U);
     } else {
         if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
@@ -1085,8 +1089,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1,
+       bit 10 the check above also wants the address aligned */
+    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 |
+                                   (op.align && op.bytes > 1 ? 1u << 10 : 0) : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
                         see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
@@ -1284,15 +1290,26 @@ static void translate_dc_zva(Emit *e, uint32_t insn, uint64_t pc) {
    still goes through the helper. Returns 1 if handled. */
 #define SR(op0, op1, crn, crm, op2) ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
 
+/* A field of the CPU, at any offset: one too far for an LDR's immediate is reached through the register itself. */
+static void put_ldr_cpu(Emit *e, int r, uint32_t off) {
+    if (off < 32768) {
+        put(e, LDR_X(r, 28, off));
+        return;
+    }
+    put(e, 0xd2800000u | (off & 0xffff) << 5 | (uint32_t)r);         /* movz r, #low */
+    put(e, 0xf2a00000u | (off >> 16) << 5 | (uint32_t)r);            /* movk r, #high, lsl 16 */
+    put(e, 0xf8606800u | (uint32_t)r << 16 | 28 << 5 | (uint32_t)r); /* ldr r, [x28, r] */
+}
+
 static void put_load_field(Emit *e, int rt, uint32_t off) {
     if (rt == 31) return;
     if (!is_stolen(rt)) {
-        put(e, LDR_X(rt, 28, off));
+        put_ldr_cpu(e, rt, off);
         return;
     }
     uint8_t s = 15; /* free scratch: the spill below is empty */
     spill(e, &s, 1);
-    put(e, LDR_X(s, 28, off));
+    put_ldr_cpu(e, s, off);
     put(e, STR_X(s, 28, slot_of(rt)));
     unspill(e, &s, 1);
 }
@@ -1532,6 +1549,19 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         if (!read || !el1) return 0;
         put_const_to(e, rt, (e->flags & HV_BLOCK_PAN) ? HV_PSTATE_PAN : 0);
         return 1;
+    /* Read at every exception and system call by Windows' kernel (a few hundred thousand times a second while it
+       starts): the stored values, as the helper would return them. */
+    case SR(3, 0, 12, 0, 0): /* VBAR_EL1 */
+    case SR(2, 0, 0, 2, 2):  /* MDSCR_EL1 */
+    case SR(3, 0, 2, 0, 0):  /* TTBR0_EL1 */
+    case SR(3, 0, 2, 0, 1):  /* TTBR1_EL1 */
+    case SR(3, 0, 13, 0, 1): /* CONTEXTIDR_EL1 */ {
+        if (!read || !el1) return 0;
+        put_load_field(e, rt, reg == SR(3, 0, 12, 0, 0) ? offsetof(HvCpu, vbar_el1) : reg == SR(2, 0, 0, 2, 2) ? offsetof(HvCpu, mdscr_el1) :
+                              reg == SR(3, 0, 2, 0, 0) ? offsetof(HvCpu, ttbr0_el1) : reg == SR(3, 0, 2, 0, 1) ? offsetof(HvCpu, ttbr1_el1) :
+                              offsetof(HvCpu, contextidr_el1));
+        return 1;
+    }
     case SR(3, 0, 4, 1, 0): /* SP_EL0: only while it is banked (SPSel = 1) */
         if (!el1 || !spx) return 0;
         if (read) put_load_field(e, rt, HV_CPU_SP_EL0);
@@ -1961,7 +1991,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->flags = b->flags;
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    e->no_ijc = !m->chain;
+    e->no_ijc = !m->chain || (b->flags & HV_BLOCK_STEP);
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
@@ -1969,6 +1999,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
+    if (b->flags & HV_BLOCK_STEP) max = 1; /* single-stepped: the dispatcher takes the step exception after it */
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
     int ended = 0;
@@ -1979,7 +2010,12 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
+        int cold0 = e->in_cold;
         ended = translate_one(e, code[i], pc);
+        /* An instruction copied as it is (one word, the guest's own) names no stolen register, so it cannot have
+           touched host x15: a group's addend there is still there for the access after it. */
+        if (hv_knob[HV_K_UCARRY] && !ended && !cold0 && !e->in_cold && e->n == n0 + 1 && n0 < MAX_WORDS && e->w[n0] == code[i])
+            e->u_live = e->u_prev;
         if (m->stats_interval) {
             HvInsnKind k = hv_classify(code[i]);
             m->stats.kind_insns[k & 15]++;
@@ -2078,7 +2114,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     for (uint32_t k = 0; k < e->nsite && !m->trace; k++) { /* tracing logs every block entry */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
-        if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
+        if (m->slot_xa[slot] || e->site[k].flags != b->flags || (b->flags & HV_BLOCK_STEP) || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
         const uint32_t *code = NULL;
         if (t == b->va) code = dst;
         else {

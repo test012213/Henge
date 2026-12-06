@@ -18,8 +18,26 @@ enum EngineTuning {
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
     ]
 
+    /// Linux guests' 3D: the app's Frameworks, when virglrenderer is embedded there (project.yml). HV_VIRGL= in
+    /// henge-env.txt turns it off.
+    static var gpuFrameworks: String? {
+        guard let dir = Bundle.main.privateFrameworksPath,
+              FileManager.default.fileExists(atPath: dir + "/virglrenderer.1.framework") else { return nil }
+        return dir
+    }
+
+    /// Windows guests' GPU: the same folder, when it also has dxmt-native (Direct3D 11 on Metal), which UTM's
+    /// Direct3D driver in the guest is carried out by.
+    static var windowsGPU: String? {
+        guard let dir = gpuFrameworks, FileManager.default.fileExists(atPath: dir + "/dxmt-native.framework") else { return nil }
+        return dir
+    }
+
     static func apply() {
         var env = defaults
+        // HV_VIRGL_PRESENT: frames go to the screen as IOSurfaces (LinuxScreen). 2: read from the GPU into the surface, one
+        // copy; 1: a GPU blit, no copy, which on an iPad stopped reaching the surface after a while; 0: as before.
+        if let gpu = gpuFrameworks { env["HV_VIRGL"] = gpu; env["HV_VIRGL_PRESENT"] = "2" }
         let d = UserDefaults.standard
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }

@@ -29,6 +29,11 @@ typedef struct HvRam {
        phone's busy time at a login, and the other CPUs waited for the lock). */
     uint32_t *xhead;
     size_t npages;
+    /* A paged region (hv_machine_add_paged_ram): where each of its 4 KB pages is in this process, or NULL for a
+       page with nothing behind it. host is NULL. For memory a device puts together a page at a time: a GPU's
+       shared region, where a guest whose pages are 4 KB places the host's buffers at any multiple of that,
+       and the host's own pages are 16 KB, so no one stretch of host addresses could hold them. */
+    uint8_t **page_host;
 } HvRam;
 
 typedef struct HvMmio {
@@ -57,6 +62,7 @@ typedef struct HvBlock {
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
 #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
 #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+#define HV_BLOCK_STEP  16u       /* EL0 being single-stepped (MDSCR_EL1.SS, PSTATE.SS): one instruction, linked to nothing */
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
@@ -76,6 +82,8 @@ typedef struct HvStats {
     uint64_t syncs, sync_ticks;        /* TLBI acks waited for, and host ticks spent waiting */
     uint64_t sync_len[4], sync_len_ticks[4]; /* those waits by length: under 10 us, 100 us, 1 ms, longer */
     uint64_t sync_probe[4];            /* a wait 100 us long looks at the other CPU: thread off a core, on one, mid walk, mid cache fill */
+    uint64_t sync_pc[8];               /* where the CPUs waited on for 1 ms last entered a block (| el), the newest 8 */
+    uint32_t nsync_pc;
     uint64_t sync_phase[6];            /* a wait 1 ms long: the other CPU running (guest code or dispatcher), translating, in a helper,
                                           waiting for acks itself, at the flush barrier; or its thread off a core */
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
@@ -108,6 +116,7 @@ typedef struct HvStats {
     uint64_t code_ijc[3];     /* code changes: no cached target into the page, its VA page's targets dropped, all dropped (HV_IJC_PAGES) */
     uint64_t ijc_reset_kind[4]; /* whole branch-cache drops: user half, kernel half, one process's by TLBI ASID, one process's by a range of 64 MB or more */
     uint64_t kernel_ranges;   /* big kernel-range TLBIs, dropped by range rather than with everything */
+    uint64_t kswitches;       /* TTBR1 to another table, with the kernel entries both tables agree on kept */
     uint64_t tlb_range_flushes; /* and that dropped only the TLB entries in the range */     /* of hv_ijc_resolve's lookups, ones that walked for the target page */   /* hv_ijc_resolve could not: chaining off/odd target, filters full, no TLB entry, block not made yet */   /* the same for hv_ijc_resolve's fills */
     uint64_t fill_kind[4];    /* ijc fills into an empty slot, over another live salt, over the same salt, over a dead salt */
     uint64_t flush_why[8];
@@ -208,6 +217,22 @@ typedef struct HvPerCpu {
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
+    /* User block mappings bigger than the TLB's pages (Linux's 2 MB transparent huge pages) that entries were filled
+       from: one TLBI by VA drops a whole block, so every entry made from it must go too, not just that VA's
+       (hv_tlb_drop_blocks). Base VA's low 56 bits | log2 of the size; more than HV_BLOCK_FILLS: not known which. */
+#define HV_BLOCK_FILLS 32
+    uint64_t block_fill[HV_BLOCK_FILLS];
+    uint32_t nblock_fills;
+    /* The same for the kernel half, where a kernel may map all of memory in blocks (and Windows takes single
+       ones apart and gives their memory to something else, with one TLBI by VA each): for each 2 MB of address
+       space, the block an entry in it was filled from (kblock, by a hash of the address; same encoding), and a
+       short list of the blocks bigger than that. Two blocks wanting one place, or the list full: kblock_unknown,
+       and any TLBI by VA in the kernel half drops everything, which also starts these over. */
+#define HV_KBLOCK_SLOTS 1024
+#define HV_KBLOCK_BIG 16
+    uint64_t kblock[HV_KBLOCK_SLOTS];
+    uint64_t kblock_big[HV_KBLOCK_BIG];
+    uint32_t nkblock, nkblock_big, kblock_unknown;
     uint64_t stash_clock;
 } HvPerCpu;
 
@@ -219,6 +244,7 @@ typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
     int nram;
+    uint32_t tlb_epoch;  /* bumped to have every CPU empty its TLB before it runs on (hv_ram_set_pages) */
     HvRam *main_ram;     /* the largest region: guest RAM */
     HvMmio mmio[HV_MAX_MMIO];
     int nmmio;
@@ -312,6 +338,12 @@ int hv_machine_init(HvMachine *m, size_t jit_bytes);
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
 void hv_machine_free(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
+/* A region with nothing in it yet, its pages set one by one (the TLB's pages must be 4 KB). NULL if it cannot be. */
+HvRam *hv_machine_add_paged_ram(HvMachine *m, uint64_t pa, uint64_t size);
+/* Any thread: npages 4 KB pages of a paged region from page `first` are at host and on (host NULL: nowhere).
+   Taking pages away waits until no CPU has a TLB entry for them (every CPU empties its TLB), so that
+   what was behind them can be unmapped when this returns. */
+void hv_ram_set_pages(HvMachine *m, HvRam *r, uint64_t first, uint64_t npages, uint8_t *host);
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
@@ -324,7 +356,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_UCARRY, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */

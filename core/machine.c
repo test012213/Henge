@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "mmu.h"
 #include "sysreg.h"
@@ -21,7 +22,13 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY"};
+
+int hv_tlb_page_bits = 14;
+
+void hv_set_tlb_page_bits(int bits) {
+    hv_tlb_page_bits = bits;
+}
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_UCARRY"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -32,6 +39,7 @@ static void knobs_init(void) {
        the stale state that flush exists to retire (xnu reusing a hardware ASID, which can leave every process's kept
        entries stale, not just the incoming one's). It was worth ~3% on a process-spawn loop; not worth guest memory. */
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
+    if (!getenv("HV_UCARRY")) hv_knob[HV_K_UCARRY] = 1; /* a group's addend stays in x15 across copied instructions */
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
 }
 
@@ -265,6 +273,7 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
             mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
             int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
             mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
+            mm->stats.sync_pc[mm->stats.nsync_pc++ & 7] = target->pc | target->el;
         }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
@@ -417,7 +426,9 @@ void hv_machine_free(HvMachine *m) {
 
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
     if (m->nram == HV_MAX_RAM) return -1;
-    HvRam *r = &m->ram[m->nram++];
+    /* Counted once it is whole: a region may be added while CPUs run (a device's shared memory, when its
+       driver first maps some), and they look through the regions there are. */
+    HvRam *r = &m->ram[m->nram];
     r->pa = pa;
     r->size = size;
     r->host = host;
@@ -433,7 +444,35 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
-    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead ? 0 : -1;
+    if (!(r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead)) return -1;
+    __atomic_store_n(&m->nram, m->nram + 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+HvRam *hv_machine_add_paged_ram(HvMachine *m, uint64_t pa, uint64_t size) {
+    if (HV_TLB_PAGE_BITS != 12 || m->nram == HV_MAX_RAM) return NULL;
+    HvRam *r = &m->ram[m->nram];
+    r->page_host = calloc(size >> 12, sizeof *r->page_host);
+    if (!r->page_host || hv_machine_add_ram(m, pa, size, NULL, 0) != 0) return NULL;
+    return r;
+}
+
+void hv_ram_set_pages(HvMachine *m, HvRam *r, uint64_t first, uint64_t npages, uint8_t *host) {
+    for (uint64_t i = 0; i < npages && first + i < r->npages; i++)
+        __atomic_store_n(&r->page_host[first + i], host ? host + (i << 12) : NULL, __ATOMIC_RELEASE);
+    if (host) return;
+    uint32_t epoch = __atomic_add_fetch(&m->tlb_epoch, 1, __ATOMIC_SEQ_CST);
+    for (int tries = 0; tries < 40000; tries++) { /* two seconds at most: a CPU that is not running has nothing to run with */
+        int all = 1;
+        for (int i = 0; i < m->ncpus; i++) {
+            HvCpu *c = m->cpus[i];
+            if (c && !c->off && !c->halted && __atomic_load_n(&c->tlb_epoch_seen, __ATOMIC_ACQUIRE) != epoch) all = 0;
+        }
+        if (all) return;
+        hv_machine_kick_all(m);
+        usleep(50);
+    }
+    fprintf(stderr, "hengevm: a CPU did not empty its TLB in two seconds (pages taken from a paged region)\n");
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -546,6 +585,11 @@ HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r || pa + len - r->pa > r->size) return NULL;
+    if (r->page_host) { /* within one page, if the page is there */
+        uint64_t off = pa - r->pa;
+        uint8_t *p = __atomic_load_n(&r->page_host[off >> 12], __ATOMIC_ACQUIRE);
+        return p && (off & 0xfff) + len <= 0x1000 ? p + (off & 0xfff) : NULL;
+    }
     return r->host + (pa - r->pa);
 }
 
@@ -570,6 +614,11 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
 
 int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     HvRam *r = hv_ram_lookup(m, pa);
+    if (r && r->page_host) {
+        void *p = hv_phys_ptr(m, pa, len);
+        if (p) memcpy(p, buf, len);
+        return p || len <= 8 ? 0 : -1; /* a page with nothing behind it takes writes and keeps nothing */
+    }
     if (r && pa + len - r->pa <= r->size) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
         uint64_t off = pa - r->pa;

@@ -19,6 +19,10 @@
 #include "vm.h"
 #include "install.h"
 #include "snapshot.h"
+#include <zlib.h>
+
+#include "linux_disk.h"
+#include "linux_image.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -78,8 +82,8 @@ static int begin_start(char *err, size_t errlen) {
     pthread_rwlock_wrlock(&api_lock);
     if ((state != 0 && state != 2) || installer_session) {
         snprintf(err, errlen, "%s", installer_session
-                 ? "The installer is still attached. Quit Henge and open it again before starting a Mac."
-                 : "The previous Mac is still running or finishing its shutdown.");
+                 ? "The installer is still attached. Quit Henge and open it again before starting a machine."
+                 : "The previous machine is still running or finishing its shutdown.");
         pthread_rwlock_unlock(&api_lock);
         return -1;
     }
@@ -99,7 +103,7 @@ static int started(char *err, size_t errlen) {
     exit_reason = exit_outcome = 0;
     state = 1;
     if (hv_vm_start(1, on_exit) != 0) {
-        snprintf(err, errlen, "There are not enough resources to start the Mac's CPU threads.");
+        snprintf(err, errlen, "There are not enough resources to start the machine's CPU threads.");
         return failed_start();
     }
     atomic_fetch_add(&generation, 1);
@@ -214,6 +218,85 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     }
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
     return started(err, errlen);
+}
+
+int henge_vm_boot_linux(const char *disk, uint64_t ram_mb, int cpus, uint32_t width, uint32_t height, const char *extra,
+                        char *err, size_t errlen) {
+    { extern void hv_prof_ios_start(void); hv_prof_ios_start(); }
+    if (begin_start(err, errlen)) return -1;
+    HengeDualMapping *jit = henge_ios_jit_get_mapping();
+    if (!jit || !jit->rw_addr) {
+        snprintf(err, errlen, "Henge has no JIT region. Turn on JIT first.");
+        return failed_start();
+    }
+    HvVmConfig c = {.disk = disk, .ram_mb = ram_mb, .ncpus = cpus, .log = 1, .linux_from_disk = 1, .linux_extra = extra,
+                    .fb_width = width, .fb_height = height,
+                    .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
+    fprintf(stderr, "henge: booting Linux with %d CPUs, %llu MB RAM, a %ux%u screen, a %zu MB JIT region\n", cpus,
+            (unsigned long long)ram_mb, width, height, jit->size >> 20);
+    if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
+    if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
+    return started(err, errlen);
+}
+
+int henge_vm_boot_uefi(const char *firmware, const char *vars, const char *disk, const char *cdrom, uint64_t ram_mb,
+                       int cpus, uint32_t width, uint32_t height, const char *gpu, int gpu_only, char *err, size_t errlen) {
+    { extern void hv_prof_ios_start(void); hv_prof_ios_start(); }
+    if (begin_start(err, errlen)) return -1;
+    HengeDualMapping *jit = henge_ios_jit_get_mapping();
+    if (!jit || !jit->rw_addr) {
+        snprintf(err, errlen, "Henge has no JIT region. Turn on JIT first.");
+        return failed_start();
+    }
+    HvVmConfig c = {.disk = disk, .ram_mb = ram_mb, .ncpus = cpus, .log = 1, .uefi_code = firmware, .uefi_vars = vars,
+                    .cdrom = cdrom, .fb_width = width, .fb_height = height, .uefi_gpu = gpu, .uefi_gpu_only = gpu_only, .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
+    fprintf(stderr, "henge: booting UEFI firmware with %d CPUs, %llu MB RAM%s, a %zu MB JIT region\n", cpus,
+            (unsigned long long)ram_mb, cdrom ? ", installation media" : "", jit->size >> 20);
+    if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
+    if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
+    return started(err, errlen);
+}
+
+int henge_gunzip(const char *from, const char *to) {
+    gzFile in = gzopen(from, "rb");
+    if (!in) return -1;
+    FILE *out = fopen(to, "wb");
+    if (!out) {
+        gzclose(in);
+        return -1;
+    }
+    static char buf[1 << 16];
+    int n, ok = 1;
+    while ((n = gzread(in, buf, sizeof buf)) > 0)
+        if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) { ok = 0; break; }
+    if (n < 0) ok = 0;
+    gzclose(in);
+    if (fclose(out) != 0) ok = 0;
+    if (!ok) remove(to);
+    return ok ? 0 : -1;
+}
+
+static volatile double unpack_progress;
+static void on_unpack(uint64_t done, uint64_t total, void *user) {
+    (void)user;
+    unpack_progress = total ? (double)done / (double)total : 0;
+}
+int henge_linux_unpack(const char *const *parts, int nparts, const char *disk, char *err, size_t errlen) {
+    unpack_progress = 0;
+    return hv_linux_image_unpack(parts, nparts, disk, 1, on_unpack, NULL, err, errlen);
+}
+double henge_linux_unpack_progress(void) { return unpack_progress; }
+
+int henge_linux_disk_bootable(const char *disk) {
+    HvLinuxDiskBoot b;
+    char err[256];
+    if (hv_linux_disk_boot(disk, &b, err, sizeof err) != 0) return 0;
+    hv_linux_disk_boot_free(&b);
+    return 1;
+}
+
+void henge_vm_serial_write(const char *text) {
+    if (state == 1 && text) hv_vm_serial_input((const uint8_t *)text, strlen(text));
 }
 
 static volatile int install_step = -1;
@@ -411,6 +494,26 @@ void henge_vm_mouse_scroll(int dx, int dy) {
     if (dx) hv_vm_mouse_hwheel(dx);
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_display_wanted(uint32_t width, uint32_t height) {
+    if (!lock_running()) return;
+    hv_vm_display_wanted(width, height);
+    pthread_rwlock_unlock(&api_lock);
+}
+
+int henge_vm_display_size(uint32_t *width, uint32_t *height) {
+    if (!lock_running()) return -1;
+    int rc = hv_vm_display_size(width, height);
+    pthread_rwlock_unlock(&api_lock);
+    return rc;
+}
+
+int henge_vm_gpu_driver_active(void) {
+    if (!lock_running()) return 0;
+    int on = hv_vm_gpu_driver_active();
+    pthread_rwlock_unlock(&api_lock);
+    return on;
+}
+
 int henge_vm_pointer(int *x, int *y) {
     if (!lock_running()) return -1;
     int result = hv_vm_pointer(x, y);
@@ -426,6 +529,16 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height) {
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms) {
     if (!lock_running()) return;
     hv_vm_touch(finger, phase, x, y, ts_ms);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_screen_touch(int finger, int down, int x, int y) {
+    if (!lock_running()) return;
+    hv_vm_screen_touch(finger, down, x, y);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_screen_frame(uint32_t ts_ms) {
+    if (!lock_running()) return;
+    hv_vm_screen_frame(ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_touch_frame(uint32_t ts_ms) {
@@ -449,6 +562,33 @@ uint64_t henge_vm_gpu_frames(void) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
+
+void *henge_vm_linux_surface(void) {
+    if (!lock_running()) return NULL;
+    void *s = hv_vm_linux_surface();
+    pthread_rwlock_unlock(&api_lock);
+    return s;
+}
+
+int henge_vm_linux_cursor(int32_t *x, int32_t *y, int32_t *hot_x, int32_t *hot_y, uint64_t *gen, uint32_t *pixels) {
+    if (!lock_running()) return 0;
+    HvLinuxCursor c;
+    int on = hv_vm_linux_cursor(&c) == 0 && c.on;
+    if (on) {
+        *x = c.x, *y = c.y, *hot_x = c.hot_x, *hot_y = c.hot_y, *gen = c.gen;
+        if (pixels) memcpy(pixels, c.pixels, 64 * 64 * 4);
+    }
+    pthread_rwlock_unlock(&api_lock);
+    return on;
+}
+
+uint64_t henge_vm_display_changes(void) {
+    if (!lock_running()) return 0;
+    uint64_t result = hv_vm_display_changes();
+    pthread_rwlock_unlock(&api_lock);
+    return result;
+}
+
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride) {
     if (!lock_running()) return -1;
     HvBootDisplay d;

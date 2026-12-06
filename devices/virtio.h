@@ -39,17 +39,25 @@ typedef struct HvVirtio {
     uint32_t dfsel, gfsel;
     uint8_t status, isr, config_gen;
     uint16_t qsel, nq;
+    uint16_t msix_config;      /* what the driver wrote as the config interrupt's vector, read back (there is no MSI-X) */
+    uint8_t bar;               /* the BAR the registers are in: 4, or 2 on a device with shared memory (hv_virtio_add_shm) */
     HvVirtq q[HV_VIRTQ_MAX];
     uint8_t config[256];
     uint32_t config_len;
     void (*notify)(struct HvVirtio *v, int q);
     void (*config_write)(struct HvVirtio *v, uint32_t off, uint64_t val, unsigned size);
+    void (*was_reset)(struct HvVirtio *v); /* the driver reset the device (status 0): its queues are gone */
     void *dev;
 } HvVirtio;
 
 /* device_id is the virtio device type (1 net, 2 block); PCI IDs default to the
    modern 0x1af4:0x1040+id and may be changed afterwards. */
 void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_code, int nq, uint64_t features);
+
+/* A shared memory region (virtio 1.2, 4.1.4.7): BAR 4 (64-bit, prefetchable), all of it, as region `id`; the
+   registers move to BAR 2.
+   The BAR's memory is the device's business: nothing here reads or writes it. Once, after hv_virtio_init. */
+void hv_virtio_add_shm(HvVirtio *v, uint8_t id, uint64_t size);
 
 /* 1 and an element if the driver made one available, 0 if not, -1 if the ring is broken. */
 int hv_virtq_pop(HvVirtio *v, int q, HvVirtqElem *e);

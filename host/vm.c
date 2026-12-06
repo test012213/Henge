@@ -24,6 +24,10 @@
 #include "dt_fixup.h"
 #include "net_slirp.h"
 #include "sysreg.h"
+#include "linux_boot.h"
+#include "uefi_boot.h"
+#include "../devices/virtio_gpu_virgl.h"
+#include "../devices/virtio_gpu_priv.h"
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
@@ -67,7 +71,79 @@ int hv_vm_ncpus(void) { return ncpus; }
 /* arm64 boot_args: {u16 Revision, u16 Version, u64 virtBase, physBase, memSize,
    topOfKernelData, Video {baseAddr, display, rowBytes, width, height, depth}, ...}.
    Found by scanning page starts for one whose physBase is the RAM base. */
+int hv_vm_is_linux(void) { return board.fb_size != 0; }
+
+static void (*serial_out)(void *, uint8_t);
+static void *serial_out_opaque;
+
+void hv_vm_set_serial_output(void (*out)(void *opaque, uint8_t c), void *opaque) {
+    serial_out = out, serial_out_opaque = opaque;
+    if (board.uart && out) board.uart->output = out, board.uart->output_opaque = opaque;
+}
+
+size_t hv_vm_serial_input(const uint8_t *buf, size_t len) {
+    if (!board.uart) return 0;
+    size_t n = 0;
+    hv_dev_lock(&m);
+    while (n < len && hv_pl011_receive(board.uart, buf[n])) n++;
+    hv_dev_unlock(&m);
+    return n;
+}
+
+void hv_vm_display_wanted(uint32_t width, uint32_t height) {
+    if (!board.fwcfg || !board.gpu) return;
+    hv_dev_lock(&m);
+    hv_virtio_gpu_want_size(board.gpu, width, height);
+    hv_dev_unlock(&m);
+    hv_machine_wake(&m);
+}
+
+int hv_vm_display_size(uint32_t *width, uint32_t *height) {
+    if (board.fwcfg && board.gpu && board.gpu->enabled) {
+        *width = board.gpu->width, *height = board.gpu->height;
+        return 0;
+    }
+    if (!board.fb_size) return -1;
+    *width = board.fb_width, *height = board.fb_height;
+    return 0;
+}
+
+int hv_vm_gpu_driver_active(void) { return board.fwcfg && board.gpu && board.gpu->d3d && board.gpu->enabled; }
+
 int hv_vm_boot_display(HvBootDisplay *d) {
+    if (board.fwcfg && board.gpu && board.gpu->enabled) { /* the guest's GPU driver has the display */
+        static uint32_t *composed;
+        if (!composed) composed = malloc((size_t)GPU_MAX_W * GPU_MAX_H * 4);
+        if (!composed) return -1;
+        hv_dev_lock(&m);
+        d->width = board.gpu->width, d->height = board.gpu->height, d->stride = d->width * 4;
+        hv_virtio_gpu_compose(board.gpu, composed);
+        hv_dev_unlock(&m);
+        d->pixels = (const uint8_t *)composed;
+        return 0;
+    }
+    if (board.fwcfg) { /* UEFI: wherever the firmware's display driver last said the picture is (devices/virt.c) */
+        hv_dev_lock(&m);
+        uint64_t base = board.fb_base, size = board.fb_size;
+        d->width = board.fb_width, d->height = board.fb_height, d->stride = board.fb_stride;
+        hv_dev_unlock(&m);
+        if (!size) return -1;
+        d->pixels = board.ram + (base - board.mem_base);
+        return 0;
+    }
+    if (board.fb_size) { /* Linux: its simple-framebuffer, or what virtio-gpu put there with the cursor drawn on */
+        d->pixels = board.ram + (board.fb_base - board.mem_base);
+        if (board.gpu) {
+            static uint32_t *composed;
+            if (!composed) composed = malloc((size_t)board.fb_width * board.fb_height * 4);
+            if (composed) {
+                hv_virtio_gpu_compose(board.gpu, composed);
+                d->pixels = (const uint8_t *)composed;
+            }
+        }
+        d->width = board.fb_width, d->height = board.fb_height, d->stride = board.fb_width * 4;
+        return 0;
+    }
     /* What the guest's GPU has drawn, once it has drawn anything. */
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg) return -1;
@@ -139,6 +215,10 @@ static void board_poll(void) {
         }
     }
     if (net_on) hv_net_poll();
+}
+
+static int usb_net_receive(void *card, const uint8_t *frame, uint32_t len) {
+    return hv_xhci_net_receive(card, frame, len);
 }
 
 static int fail(char *err, size_t n, const char *msg) {
@@ -247,6 +327,22 @@ void hv_vm_set_display_layer(void *layer) {
     if (previous) CFRelease(previous);
 }
 
+struct __IOSurface *hv_vm_linux_surface(void) { return board.gpu ? hv_gpu_virgl_surface(board.gpu->virgl) : NULL; }
+
+int hv_vm_linux_cursor(HvLinuxCursor *c) {
+    HvVirtioGpu *g = board.gpu;
+    if (!g) return -1;
+    c->on = g->cursor_on && g->scanout_res;
+    c->x = g->cursor_x, c->y = g->cursor_y, c->hot_x = g->hot_x, c->hot_y = g->hot_y;
+    c->gen = g->cursor_gen;
+    c->pixels = g->cursor;
+    return 0;
+}
+
+/* A UEFI guest's GPU counts changes only once its driver has the display: until then the picture is the
+   firmware's framebuffer, which says nothing when it changes (0: look every time). */
+uint64_t hv_vm_display_changes(void) { return board.gpu && (!board.fwcfg || board.gpu->enabled) ? board.gpu->changes + 1 : 0; }
+
 uint64_t hv_vm_gpu_frames(void) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     return pvg ? hv_pvg_lite_gpu_frames(pvg) : 0;
@@ -258,7 +354,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         pthread_join(primary_thread, NULL);
         primary_started = 0;
     }
-    if (!c->rom || !c->disk || !c->aux) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
+    int linux_guest = c->linux_kernel != NULL || c->linux_from_disk;
+    int uefi = c->uefi_code != NULL;
+    if (!linux_guest && !uefi && (!c->rom || !c->disk || !c->aux))
+        return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
     machine_created = 1;
     struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
     ill.sa_sigaction = on_ill;
@@ -269,13 +368,30 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         signals_installed = 1;
     }
     signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
-    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
-    if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
+    int have_disk = c->disk != NULL, have_aux = !linux_guest && !uefi && c->aux;
+    if (uefi && c->cdrom) {
+        if (hv_disk_open(&aux, c->cdrom, 0, 1) != 0) return fail(err, errlen, "Cannot open the installation media.");
+    }
+    if (have_disk && hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
+    if (have_aux && hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");
     size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
+    /* A Linux guest maps its memory in 4 KB pages, which a 16 KB TLB entry cannot hold: its TLB holds 4 KB pages.
+       UEFI firmware and Windows do the same.
+       HV_TLB_PAGE_BITS (12 or 14) overrides, for measuring. */
+    const char *tpb = getenv("HV_TLB_PAGE_BITS");
+    hv_set_tlb_page_bits(tpb && (atoi(tpb) == 12 || atoi(tpb) == 14) ? atoi(tpb) : linux_guest || uefi ? 12 : 14);
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
     m.log = c->log;
+    /* Linux: accesses through one base register in a block share a TLB lookup (HV_GROUPS), and a loop's branch back
+       tests for a request to leave before it rather than in its exit (HV_HOIST_CHECK). Measured on Python and
+       Chromium's JavaScript, by the host instructions the same guest work took: 13% and 10% fewer with both. Left
+       off for macOS, where grouping was measured no faster and makes the code about 15% bigger. */
+    if (linux_guest) {
+        if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
+        if (!getenv("HV_HOIST_CHECK")) hv_knob[HV_K_HOIST] = 1;
+    }
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
@@ -283,24 +399,56 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
                        .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
+    cfg.linux_guest = linux_guest;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
         cfg.run_installer1 = a, cfg.run_installer2 = b2;
     }
     static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
-    if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
+    if (uefi) {
+        HvVirtParams vp = {.ncpus = ncpus, .ram_size = (c->ram_mb ? c->ram_mb : 4096) << 20, .disk = have_disk ? &disk : NULL,
+                           .cdrom = c->cdrom ? &aux : NULL, .mac = mac, .vars_path = c->uefi_vars,
+                           .screen_width = c->fb_width, .screen_height = c->fb_height, .gpu_dir = c->uefi_gpu, .no_ramfb = c->uefi_gpu_only};
+        if (hv_virt_create(&board, &m, cpus, &vp) != 0)
+            return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
+        HvUefiBoot ub = {.code = c->uefi_code, .dtb_out = getenv("HV_DTB_OUT")};
+        if (hv_uefi_load(&board, &ub, err, errlen) != 0) return -1;
+        if (serial_out) board.uart->output = serial_out, board.uart->output_opaque = serial_out_opaque;
+    } else if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, have_disk ? &disk : NULL,
+                                 have_aux ? &aux : NULL, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
-    if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
-    hv_vmapple_reset_cpu(&board);
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
-    if (dt_fixup_on) hv_dt_fixup_run();
-    if (board.net && !c->no_net) {
-        if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
+    dt_fixup_on = 0;
+    if (linux_guest) {
+        /* The display: the top of RAM, 2 MB aligned, left out of the guest's memory node. */
+        board.fb_width = c->fb_width ? c->fb_width : 1280;
+        board.fb_height = c->fb_height ? c->fb_height : getenv("HV_FB_H") ? atoi(getenv("HV_FB_H")) : 800;
+        uint64_t fb = ((uint64_t)board.fb_width * board.fb_height * 4 + (2ull << 20) - 1) & ~((2ull << 20) - 1);
+        board.fb_size = fb;
+        board.fb_base = board.mem_base + board.ram_size - fb;
+        if (!getenv("HV_LINUX_SIMPLEFB"))
+            board.gpu = hv_virtio_gpu_create(&m, board.pcie, board.fb_width, board.fb_height,
+                                             (uint32_t *)(void *)(board.ram + (board.fb_base - board.mem_base)));
+        hv_vmapple_reset_cpu(&board);
+        HvLinuxBoot lb = {.kernel = c->linux_kernel, .initrd = c->linux_initrd, .cmdline = c->linux_cmdline,
+                          .disk = c->disk, .extra = c->linux_extra,
+                          .dtb_out = getenv("HV_DTB_OUT")};
+        if (hv_linux_load(&board, &lb, err, errlen) != 0) return -1;
+        if (serial_out) board.uart->output = serial_out, board.uart->output_opaque = serial_out_opaque;
+    } else if (!uefi) {
+        if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
+        hv_vmapple_reset_cpu(&board);
+        dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
+        if (dt_fixup_on) hv_dt_fixup_run();
+    }
+    if ((board.net || board.usb_net) && !c->no_net) {
+        if ((board.net ? hv_net_attach(&m, board.net)
+                       : hv_net_attach_card(&m, usb_net_receive, board.usb, &board.usb->net_transmit)) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;
     }
     sound_on = board.snd && !c->no_sound;
     if (sound_on) hv_audio_attach(board.snd);
+    if (board.hda && !c->no_sound) hv_audio_attach_pcm(&board.hda->backend, hv_hda_pull, board.hda);
     pause_state = 0;
     board.poll = board_poll;
     if (board.vusb && getenv("HV_VUSB_PROBE")) hv_usb_probe_start(board.vusb);
@@ -580,6 +728,7 @@ static void *cpu0_thread(void *unused) {
     /* A DMA worker can still be writing after the guest CPUs have exited. */
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
+    hv_nvme_stop(board.nvme);
     hv_audio_detach();
     hv_vm_flush_disks();
     if (exit_cb) exit_cb(r);
@@ -641,11 +790,33 @@ static os_unfair_lock rctrl_lock = OS_UNFAIR_LOCK_INIT;
 static int rctrl_user, rctrl_click;
 static int left_user, left_click, left_sent; /* only the pointer queue touches these */
 
+/* A UEFI guest's pointer is a tablet (devices/xhci.h), which says where it is: Windows has no driver
+   for virtio's mouse or for the Magic Trackpad. So what the host UI has for the other guests, a mouse's
+   moves and a trackpad's fingers, moves a pointer kept here, and the tablet reports it. */
+static struct {
+    os_unfair_lock lock;
+    double x, y;      /* display pixels */
+    int buttons;      /* bit 0 left, 1 right, 2 middle */
+    int known;
+    struct { int in, x, y; } finger[16];
+    double scroll;    /* two fingers' travel that has not made a wheel notch yet */
+} tab = {.lock = OS_UNFAIR_LOCK_INIT};
+
 static dispatch_queue_t pointer_queue(void) {
     static dispatch_queue_t q;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("henge.pointer", DISPATCH_QUEUE_SERIAL); });
     return q;
+}
+
+/* A Linux guest has no USB controller (its xHCI driver and devices/xhci.c, written for macOS, corrupt its
+   memory), so its keys go to the virtio keyboard instead. */
+static void key_linux(uint16_t code, int down) {
+    if (board.usb) hv_xhci_key_linux(board.usb, code, down);
+    else if (board.keyboard && code) {
+        hv_virtio_input_send(board.keyboard, HV_EV_KEY, code, down);
+        hv_virtio_input_send(board.keyboard, HV_EV_SYN, 0, 0);
+    }
 }
 
 static void stop_pointer(void) {
@@ -654,6 +825,8 @@ static void stop_pointer(void) {
        discard queued input before releasing the keyboard and mouse. */
     dispatch_sync(pointer_queue(), ^{
         left_user = left_click = left_sent = 0;
+        tab.buttons = 0, tab.known = 0;
+        memset(tab.finger, 0, sizeof tab.finger);
         os_unfair_lock_lock(&rctrl_lock);
         rctrl_user = rctrl_click = 0;
         os_unfair_lock_unlock(&rctrl_lock);
@@ -663,24 +836,91 @@ static void stop_pointer(void) {
 static void rctrl_hold(int *owner, int down) {
     os_unfair_lock_lock(&rctrl_lock);
     *owner = down;
-    hv_xhci_key(board.usb, HID_RIGHT_CONTROL, rctrl_user || rctrl_click);
+    if (board.usb) hv_xhci_key(board.usb, HID_RIGHT_CONTROL, rctrl_user || rctrl_click);
+    else key_linux(LINUX_KEY_RIGHTCTRL, rctrl_user || rctrl_click);
     os_unfair_lock_unlock(&rctrl_lock);
 }
 
 void hv_vm_key(uint16_t code, int down) {
     if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
-    else hv_xhci_key_linux(board.usb, code, down);
+    else key_linux(code, down);
 }
 
 void hv_vm_key_hid(uint8_t usage, int down) {
     if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
-    else hv_xhci_key(board.usb, usage, down);
+    else if (board.usb) hv_xhci_key(board.usb, usage, down);
+    else key_linux(hv_hid_to_linux(usage), down);
+}
+
+static void tab_size(double *w, double *h) {
+    if (board.gpu && board.gpu->enabled) {
+        *w = board.gpu->width, *h = board.gpu->height;
+        return;
+    }
+    *w = board.fb_width > 1 ? board.fb_width : 800, *h = board.fb_height > 1 ? board.fb_height : 600;
+}
+
+/* With tab.lock held. */
+static void tab_send(double dx, double dy, int wheel_notches) {
+    double w, h;
+    tab_size(&w, &h);
+    if (!tab.known) tab.x = w / 2, tab.y = h / 2, tab.known = 1;
+    tab.x += dx, tab.y += dy;
+    tab.x = tab.x < 0 ? 0 : tab.x > w - 1 ? w - 1 : tab.x;
+    tab.y = tab.y < 0 ? 0 : tab.y > h - 1 ? h - 1 : tab.y;
+    if (!atomic_load(&input_stopping))
+        hv_xhci_pointer(board.usb, (int)(tab.x * 32767 / (w - 1)), (int)(tab.y * 32767 / (h - 1)), tab.buttons, wheel_notches);
+}
+
+static void tab_move(int dx, int dy, int wheel_notches) {
+    os_unfair_lock_lock(&tab.lock);
+    tab_send(dx, dy, wheel_notches);
+    os_unfair_lock_unlock(&tab.lock);
+}
+
+static void tab_button(int button, int down) {
+    os_unfair_lock_lock(&tab.lock);
+    tab.buttons = down ? tab.buttons | 1 << button : tab.buttons & ~(1 << button);
+    tab_send(0, 0, 0);
+    os_unfair_lock_unlock(&tab.lock);
+}
+
+/* A finger on the host's trackpad surface, in the Magic Trackpad's sensor units. One finger moving moves
+   the pointer, a swipe across the pad taking it about one and a half times across the display. Two
+   scroll, the way the content under them would go. */
+static void tab_touch(int id, int phase, int x, int y) {
+    if (id < 0 || id >= 16) return;
+    os_unfair_lock_lock(&tab.lock);
+    int down = 0;
+    for (int i = 0; i < 16; i++) down += tab.finger[i].in;
+    if (phase == 1 && tab.finger[id].in) {
+        double w, h;
+        tab_size(&w, &h);
+        double scale = w * 1.5 / HV_TP_SENSOR_X;
+        int dx = x - tab.finger[id].x, dy = y - tab.finger[id].y;
+        if (down == 1) tab_send(dx * scale, dy * scale, 0);
+        else if (down == 2) {
+            tab.scroll += dy / 2.0; /* each of the two fingers reports its own move */
+            int notches = (int)(tab.scroll / 160);
+            if (notches) {
+                tab.scroll -= notches * 160;
+                tab_send(0, 0, notches);
+            }
+        }
+    }
+    if (phase == 2) tab.finger[id].in = 0, tab.scroll = 0;
+    else tab.finger[id].in = 1, tab.finger[id].x = x, tab.finger[id].y = y;
+    os_unfair_lock_unlock(&tab.lock);
 }
 
 static void move_now(void *ctx) {
     if (atomic_load(&input_stopping)) return;
     int64_t packed = (int64_t)(intptr_t)ctx;
     int32_t dx = (int32_t)(packed >> 32), dy = (int32_t)packed;
+    if (board.fwcfg) {
+        tab_move(dx, dy, 0);
+        return;
+    }
     if (dx) hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, dx);
     if (dy) hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_Y, dy);
     hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
@@ -703,6 +943,10 @@ static void button_now(void *ctx) {
     if (atomic_load(&input_stopping)) return;
     intptr_t v = (intptr_t)ctx;
     int button = (int)(v >> 1), down = (int)(v & 1);
+    if (board.fwcfg) {
+        tab_button(button, down);
+        return;
+    }
     if (button == 0) {
         left_user = down;
         left_update();
@@ -730,6 +974,17 @@ void hv_vm_mouse_button(int button, int down) {
 
 /* The guest takes a wheel event as 8 bits: -200 arrives as +56, the wrong way. So big moves go in pieces. */
 static void wheel(uint16_t axis, int amount) {
+    if (board.fwcfg) { /* the tablet has one wheel */
+        /* The host UI's wheel units are what macOS scrolls smoothly by, many each moment of a swipe. A notch
+           of this wheel is three lines in Windows: one for every 40 units. */
+        static int units;
+        if (axis != HV_REL_WHEEL) return;
+        units += amount;
+        int notches = units / 40;
+        units -= notches * 40;
+        if (notches) tab_move(0, 0, notches > 127 ? 127 : notches < -127 ? -127 : notches);
+        return;
+    }
     while (amount) {
         int piece = amount > 100 ? 100 : amount < -100 ? -100 : amount;
         hv_virtio_input_send(board.mouse, HV_EV_REL, axis, piece);
@@ -738,10 +993,33 @@ static void wheel(uint16_t axis, int amount) {
     }
 }
 
+void hv_vm_pointer_abs(int x, int y, int buttons, int wheel_notches) {
+    double w, h;
+    os_unfair_lock_lock(&tab.lock);
+    tab_size(&w, &h);
+    tab.x = x * (w - 1) / 32767, tab.y = y * (h - 1) / 32767, tab.buttons = buttons, tab.known = 1;
+    tab_send(0, 0, wheel_notches);
+    os_unfair_lock_unlock(&tab.lock);
+}
+
 void hv_vm_mouse_wheel(int dy) { wheel(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel(HV_REL_HWHEEL, dx); }
 
+/* The UEFI board's touch screen: a finger (0 to 4) down or moved, or lifted, at x, y in 0..32767 across the
+   guest's picture; then a frame, which is what reports them. */
+void hv_vm_screen_touch(int finger, int down, int x, int y) {
+    if (board.fwcfg) hv_xhci_screen_touch(board.usb, finger, down, x, y);
+}
+
+void hv_vm_screen_frame(uint32_t ts_ms) {
+    if (board.fwcfg) hv_xhci_screen_frame(board.usb, ts_ms);
+}
+
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
+    if (board.fwcfg) {
+        tab_touch(id, phase, x, y);
+        return;
+    }
     if (x < 0) x = 0;
     if (x > HV_TP_SENSOR_X) x = HV_TP_SENSOR_X;
     if (y < 0) y = 0;
@@ -749,11 +1027,23 @@ void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     hv_xhci_touch(board.usb, id, phase, x, y, ts_ms);
 }
 
-void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
+void hv_vm_touch_frame(uint32_t ts_ms) {
+    if (!board.fwcfg) hv_xhci_touch_frame(board.usb, ts_ms);
+}
 
-void hv_vm_touch_button(int down) { hv_xhci_touch_button(board.usb, down); }
+void hv_vm_touch_button(int down) {
+    if (board.fwcfg) hv_vm_mouse_button(0, down);
+    else hv_xhci_touch_button(board.usb, down);
+}
 
 int hv_vm_pointer(int *x, int *y) {
+    if (board.fwcfg) {
+        os_unfair_lock_lock(&tab.lock);
+        int known = tab.known;
+        *x = (int)tab.x, *y = (int)tab.y;
+        os_unfair_lock_unlock(&tab.lock);
+        return known ? 0 : -1;
+    }
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     const uint8_t *page = pvg ? hv_pvg_lite_display_page(pvg) : NULL;
     if (!page) return -1;
@@ -764,6 +1054,27 @@ int hv_vm_pointer(int *x, int *y) {
 }
 
 int hv_vm_snapshot(uint8_t *bgra, int width, int height) {
+    if (board.fb_size && !board.fwcfg && width > 0 && height > 0) { /* Linux: its framebuffer, scaled (nearest) */
+        const uint32_t *src = (const uint32_t *)(const void *)(board.ram + (board.fb_base - board.mem_base));
+        HvBootDisplay d; /* virtio-gpu's picture, wherever it is kept, with the pointer on it */
+        if (board.gpu && hv_vm_boot_display(&d) == 0) src = (const uint32_t *)(const void *)d.pixels;
+        uint32_t *dst = (uint32_t *)(void *)bgra;
+        for (int y = 0; y < height; y++) {
+            const uint32_t *row = src + (uint64_t)((uint64_t)y * board.fb_height / (uint64_t)height) * board.fb_width;
+            for (int x = 0; x < width; x++) dst[y * width + x] = row[(uint64_t)x * board.fb_width / (uint64_t)width] | 0xff000000u;
+        }
+        return 0;
+    }
+    if (board.fwcfg) { /* UEFI: the firmware's framebuffer, the same way */
+        HvBootDisplay d;
+        if (width <= 0 || height <= 0 || hv_vm_boot_display(&d) != 0 || !d.width || !d.height) return -1;
+        uint32_t *dst = (uint32_t *)(void *)bgra;
+        for (int y = 0; y < height; y++) {
+            const uint32_t *row = (const uint32_t *)(const void *)(d.pixels + (uint64_t)y * d.height / (uint64_t)height * d.stride);
+            for (int x = 0; x < width; x++) dst[y * width + x] = row[(uint64_t)x * d.width / (uint64_t)width] | 0xff000000u;
+        }
+        return 0;
+    }
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg || width <= 0 || height <= 0) return -1;
     return hv_pvg_lite_snapshot(pvg, bgra, (uint32_t)width, (uint32_t)height);

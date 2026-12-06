@@ -1,8 +1,10 @@
 #include "gicv3.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Register layout follows the GICv3 architecture specification (IHI 0069);
    behaviour is checked against QEMU's hw/intc/arm_gicv3*. */
@@ -45,6 +47,12 @@ static int target_of(HvGic *g, int i) {
     return c < ncpus(g) ? c : 0;
 }
 
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 /* CPU c's highest-priority pending interrupt; with `masked`, only one PMR and the running priority let through. */
 static int hppi(HvGic *g, int c, int masked) {
     int best = SPURIOUS, best_prio = 0x100;
@@ -63,6 +71,10 @@ static int hppi(HvGic *g, int c, int masked) {
             if (i < 32 || i >= HV_GIC_NUM_IRQS) continue;
             if (!g->enabled[i] || g->active[i] || !pending(g, c, i)) continue;
             if (target_of(g, i) != c) continue;
+            if (g->hold_until[i]) {
+                if (now_ns() < g->hold_until[i]) continue;
+                g->hold_until[i] = 0;
+            }
             if (!group_enabled(g, c, g->group[i])) continue;
             if (g->priority[i] < best_prio) {
                 best = i;
@@ -91,6 +103,7 @@ static void hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
     level = level != 0;
     if (g->level[intid] == level) return; /* nothing changed: skip the rescan */
     if (g->edge[intid] && level) g->latch[intid] = 1;
+    if (!level) g->streak[intid] = 0, g->hold_until[intid] = 0;
     g->level[intid] = (uint8_t)level;
     hv_gicv3_update(g);
 }
@@ -120,6 +133,30 @@ static uint64_t acknowledge(HvGic *g, int c, int grp) {
     F(g, c, latch, i) = 0;
     HvGicCpu *k = &g->cpu[c];
     if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, F(g, c, priority, i), (uint8_t)grp};
+    g->acks[i]++;
+    /* The eighth time running with its line still up: from here it waits 200 us before each next time
+       (hv_gicv3_tick signals it, so nearer a millisecond). */
+    if (i >= 32 && !g->edge[i] && g->level[i] && ++g->streak[i] >= 8) {
+        g->streak[i] = 8;
+        g->hold_until[i] = now_ns() + 200000;
+        g->held = 1;
+    }
+    if (++g->nacks == 1u << 19) { /* half a million: in under two seconds, one interrupt taking most of them is a storm */
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+        int top = 0;
+        for (int n = 1; n < HV_GIC_NUM_IRQS; n++)
+            if (g->acks[n] > g->acks[top]) top = n;
+        if (now - g->acks_since < 2000 && g->acks[top] > g->nacks / 2)
+            fprintf(stderr, "hengevm: interrupt storm: INTID %d taken %u times in %llu ms on CPU %d (%s, line %d, latch %d, route %llx)\n", top,
+                    g->acks[top], (unsigned long long)(now - g->acks_since), c, F(g, c, edge, top) ? "edge" : "level",
+                    F(g, c, level, top), F(g, c, latch, top), (unsigned long long)(top >= 32 ? g->route[top] : 0));
+        if (now - g->acks_since < 2000 && g->acks[top] > g->nacks / 2 && g->storm) g->storm(g->storm_opaque, top);
+        memset(g->acks, 0, sizeof g->acks);
+        g->nacks = 0;
+        g->acks_since = now;
+    }
     hv_gicv3_update(g);
     return (uint64_t)i;
 }
@@ -316,10 +353,14 @@ static uint64_t dist_read_body(void *opaque, uint64_t off, unsigned size) {
 static void dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvGic *g = opaque;
     if (off >= 0x6100 && off < 0x6100 + 8 * HV_GIC_NUM_IRQS) {
-        uint64_t *r = &g->route[(off - 0x6000) / 8];
+        uint64_t *r = &g->route[(off - 0x6000) / 8], was = *r;
         if (size == 8) *r = v;
         else if (off & 4) *r = (*r & 0xffffffffull) | v << 32;
         else *r = (*r & ~0xffffffffull) | (uint32_t)v;
+        if (*r != was) {
+            if (getenv("HV_GIC_LOG")) fprintf(stderr, "hengevm: gic: INTID %d routed %llx -> %llx\n", (int)((off - 0x6000) / 8), (unsigned long long)was, (unsigned long long)*r);
+            hv_gicv3_update(g); /* a pending interrupt goes to its new CPU, and leaves the old one's line */
+        }
         return;
     }
     uint32_t a = (uint32_t)off & ~3u, mask = size_mask(off, size);
@@ -382,6 +423,16 @@ static void redist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned s
    Devices call in holding the device lock; the CPUs' ICC registers and timers do not need it. */
 void hv_gicv3_update(HvGic *g) {
     pthread_mutex_lock(&g->mu);
+    hv_gicv3_update_body(g);
+    pthread_mutex_unlock(&g->mu);
+}
+
+void hv_gicv3_tick(HvGic *g) {
+    if (!g || !g->held) return;
+    pthread_mutex_lock(&g->mu);
+    g->held = 0;
+    for (int i = 32; i < HV_GIC_NUM_IRQS; i++)
+        if (g->hold_until[i]) g->held = 1;
     hv_gicv3_update_body(g);
     pthread_mutex_unlock(&g->mu);
 }

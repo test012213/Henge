@@ -36,7 +36,7 @@ struct HengeApp: App {
 }
 
 struct RootView: View {
-    enum Tab: Hashable { case macs, install, settings }
+    enum Tab: Hashable { case macs, linux, windows, install, settings }
 
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
@@ -51,6 +51,12 @@ struct RootView: View {
                 HomeView(running: $running, tab: $tab)
                     .tabItem { Label("Macs", systemImage: "macwindow") }
                     .tag(Tab.macs)
+                LinuxView(running: $running)
+                    .tabItem { Label("Linux", systemImage: "terminal") }
+                    .tag(Tab.linux)
+                WindowsView(running: $running)
+                    .tabItem { Label("Windows", systemImage: "pc") }
+                    .tag(Tab.windows)
                 InstallView()
                     .tabItem { Label("Install", systemImage: "arrow.down.circle") }
                     .tag(Tab.install)
@@ -90,6 +96,16 @@ struct RootView: View {
             }
         }
         .onChange(of: jit.attachGeneration) { _ in JITBootstrap.prewarm() } // the built-in helper attached
+        .onReceive(NotificationCenter.default.publisher(for: Autopilot.showTab)) { note in
+            switch note.object as? String {
+            case "macs": tab = .macs
+            case "linux": tab = .linux
+            case "windows": tab = .windows
+            case "install": tab = .install
+            case "settings": tab = .settings
+            default: break
+            }
+        }
         .task { // testing only: HENGE_AUTOPILOT
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.

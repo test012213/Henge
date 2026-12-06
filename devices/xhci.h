@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 
+#include "disk.h"
 #include "pcie.h"
 
 /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
@@ -13,8 +14,17 @@
    any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
    (hv_xhci_poll). */
 #define HV_XHCI_SLOTS 8
-#define HV_XHCI_PORTS 2
+#define HV_XHCI_PORTS 2      /* the virtual Mac's */
+#define HV_XHCI_MAX_PORTS 6
 #define HV_XHCI_DEVICES 2
+/* What can sit on a port. The virtual Mac has the first two. The UEFI board (hv_xhci_create_pc) has a
+   keyboard, a tablet (a pointer that reports where it is on the screen, as QEMU's usb-tablet does: no
+   mouse to capture) and, with installation media, a USB CD-ROM drive (mass storage, bulk-only, SCSI):
+   devices Windows has drivers for out of the box. So is the network card, a CDC NCM function. */
+enum { HV_USB_KEYBOARD, HV_USB_TRACKPAD, HV_USB_TABLET, HV_USB_CDROM, HV_USB_NET, HV_USB_SCREEN };
+#define HV_SCREEN_FINGERS 5
+#define HV_SCREEN_REPORT (1 + HV_SCREEN_FINGERS * 6 + 3) /* the ID; tip, contact, X, Y for each finger; how many; the scan time */
+#define HV_TAB_REPORTS 64
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
 #define HV_XHCI_REPORTS 256
@@ -40,7 +50,10 @@ typedef struct HvXhci {
     uint64_t dcbaap;
     HvXhciRing cmd;
     int cmd_running;
-    uint32_t portsc[HV_XHCI_PORTS];
+    uint32_t portsc[HV_XHCI_MAX_PORTS];
+    int nports;
+    int kind[HV_XHCI_MAX_PORTS]; /* HV_USB_*: the device on each port */
+    int pc;                      /* the UEFI board's set of devices */
     /* interrupters and their event rings (macOS's driver wants at least three) */
     struct HvXhciIntr {
         uint32_t iman, imod, erstsz;
@@ -56,6 +69,10 @@ typedef struct HvXhci {
         int configured;
         HvXhciRing ep[HV_XHCI_EPS];
         int ep_running[HV_XHCI_EPS];
+        /* pc: the control transfer in progress */
+        uint8_t setup[8];
+        uint8_t reply[512];
+        int reply_len;   /* -1: the request is refused (a stall at its next stage) */
     } slots[HV_XHCI_SLOTS + 1];
     /* keyboard reports waiting for an IN transfer (8 bytes each) */
     pthread_mutex_t mu;
@@ -83,9 +100,53 @@ typedef struct HvXhci {
     uint32_t tp_multi_logs; /* multi-finger deliveries logged, capped */
     uint8_t tp_f1[8];   /* feature report 1: the header for the selected sensor register */
     int tp_f1_len;
+    /* The tablet: reports waiting for an IN transfer (buttons, x, y, wheel: 6 bytes each), under mu. */
+    uint8_t tab_reports[HV_TAB_REPORTS][6];
+    uint32_t tab_rhead, tab_rtail;
+    uint8_t tab_state[6];
+    /* The touch screen: its fingers as last told (hv_xhci_screen_touch), and the reports made of them at each
+       frame, waiting for an IN transfer; under mu. */
+    struct { uint8_t down, lifted; uint16_t x, y; } scr_finger[HV_SCREEN_FINGERS];
+    uint8_t scr_reports[HV_TAB_REPORTS][HV_SCREEN_REPORT];
+    uint32_t scr_rhead, scr_rtail;
+    /* The CD-ROM drive: one command at a time, as bulk-only transport has it. */
+    HvDisk *cd;
+    int msc_state;         /* waiting for a command, sending data, taking data, or owing the status */
+    uint32_t msc_tag;
+    uint32_t msc_expected; /* bytes the host said the command would move */
+    uint32_t msc_moved;
+    uint8_t msc_failed;
+    uint8_t sense_key, sense_asc;
+    uint8_t *msc_buf;      /* the data on its way to the host */
+    uint64_t msc_cap;
+    uint64_t msc_len, msc_off;
+    /* The network card (CDC NCM). The host side is a pair of hooks, as virtio-net's is: transmit gets
+       every frame the guest sends, and frames for the guest go in through hv_xhci_net_receive. */
+    uint8_t net_mac[6];
+    int net_alt;           /* the data interface's alternate setting: 1 once the guest brings the network up */
+    int net_notify;        /* notifications owed: 2 the link's speed and then its state, 1 its state */
+    uint16_t net_seq;
+    uint8_t *net_buf;      /* one NTB */
+    void (*net_transmit)(void *opaque, const uint8_t *frame, uint32_t len);
+    void *net_opaque;
+    uint64_t net_tx_frames, net_rx_frames, net_rx_dropped;
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
+/* The UEFI board's: a keyboard, a tablet and, if cdrom is not NULL, a CD-ROM drive holding it, and if
+   mac is not NULL, a network card with that address. */
+HvXhci *hv_xhci_create_pc(HvMachine *m, HvPcie *bus, HvDisk *cdrom, const uint8_t *mac);
+/* CPU thread: a frame for the guest. 0 if the guest has no transfer waiting for one (the caller keeps
+   the frame for later). */
+int hv_xhci_net_receive(HvXhci *x, const uint8_t *frame, uint32_t len);
+/* Any thread: where the tablet's pointer is (0..32767 across the display, each way) and which buttons
+   are down (bit 0 left, 1 right, 2 middle); wheel is a number of notches turned since the last call. */
+void hv_xhci_pointer(HvXhci *x, int px, int py, int buttons, int wheel);
+/* Any thread: the UEFI board's touch screen. A finger (0 to 4) comes down or moves (down 1) or lifts (0) at
+   px, py, 0..32767 across the display each way; hv_xhci_screen_frame then reports the fingers as they are,
+   all in one report, as a touch screen's scan does. */
+void hv_xhci_screen_touch(HvXhci *x, int finger, int down, int px, int py);
+void hv_xhci_screen_frame(HvXhci *x, uint32_t ts_ms);
 /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
@@ -104,5 +165,8 @@ void hv_xhci_touch_frame(HvXhci *x, uint32_t ts_ms);
 void hv_xhci_touch_button(HvXhci *x, int down);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);
+
+/* A HID keyboard usage as a Linux key code (0 if none). */
+uint16_t hv_hid_to_linux(uint8_t usage);
 
 #endif

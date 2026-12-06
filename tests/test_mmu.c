@@ -165,6 +165,75 @@ int main(void) {
         failures++;
     }
 
+    /* A 2 MB block (Linux's transparent huge pages) in RAM: entries for several of its pages, then a TLBI by VA
+       for one of them, as Linux sends when it puts a real page where the huge zero page was. All must go: the
+       others read the old page while writes went to the new one, and glibc's heap broke. */
+    {
+        uint8_t *big = aligned_alloc(1u << 21, 1u << 21);
+        hv_machine_add_ram(&m, 0x90000000ull, 1u << 21, big, 0);
+        if (!cpu.pc_state) cpu.pc_state = &m.percpu[0];
+        map(r4, 12, 39, 0x40400000, 2, 0x90000000ull | BLOCK | AF, 0);
+        hv_tlb_flush(&cpu);
+        int filled = 0;
+        for (int k = 0; k < 8; k++) {
+            uint64_t va = 0x40400000ull + ((uint64_t)k << HV_TLB_PAGE_BITS) + 0x10;
+            hv_mmu_access(&cpu, va, HV_ACC_READ, 1, &pa);
+            filled += hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1)->read_tag != HV_TLB_INVALID;
+        }
+        checks++;
+        if (filled != 8) {
+            printf("  FAIL 2 MB block: %d of 8 pages in the TLB\n", filled);
+            failures++;
+        }
+        cpu.el = 1;
+        cpu.x[1] = (0x40400000ull + (3ull << HV_TLB_PAGE_BITS)) >> 12; /* VA[55:12] of the block's fourth page */
+        hv_sysreg_sys(&cpu, 0xd5088321u, 0);                         /* tlbi vae1is, x1 */
+        for (int k = 0; k < 8; k++) {
+            uint64_t va = 0x40400000ull + ((uint64_t)k << HV_TLB_PAGE_BITS);
+            checks++;
+            if (hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1)->read_tag != HV_TLB_INVALID) {
+                printf("  FAIL TLBI by VA in a 2 MB block kept page %d\n", k);
+                failures++;
+            }
+        }
+    }
+
+    /* The same in the kernel half (TTBR1), where Windows maps much of its memory in 2 MB blocks and takes one
+       apart with a single TLBI by VA: the pages of the block that were left went on being written through. */
+    {
+        uint64_t k4 = alloc_table();
+        uint64_t saved_tcr = cpu.tcr_el1, saved_ttbr1 = cpu.ttbr1_el1;
+        cpu.ttbr1_el1 = k4;
+        cpu.tcr_el1 = 25 | 0u << 14 | 25u << 16 | 2u << 30 | 5ull << 32; /* 39 bits and 4 KB pages, both halves */
+        uint64_t kva = 0xffffff8040400000ull;
+        map(k4, 12, 39, kva & 0x7fffffffffull, 2, 0x90000000ull | BLOCK | AF, 0);
+        hv_tlb_flush(&cpu);
+        int filled = 0;
+        for (int k = 0; k < 8; k++) {
+            uint64_t va = kva + ((uint64_t)k << HV_TLB_PAGE_BITS) + 0x10;
+            hv_mmu_access(&cpu, va, HV_ACC_READ, 1, &pa);
+            filled += hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1)->read_tag != HV_TLB_INVALID;
+        }
+        checks++;
+        if (filled != 8) {
+            printf("  FAIL kernel 2 MB block: %d of 8 pages in the TLB\n", filled);
+            failures++;
+        }
+        cpu.el = 1;
+        cpu.x[1] = ((kva + (3ull << HV_TLB_PAGE_BITS)) >> 12) & 0xfffffffffffull;
+        hv_sysreg_sys(&cpu, 0xd5088321u, 0); /* tlbi vae1is, x1 */
+        for (int k = 0; k < 8; k++) {
+            uint64_t va = kva + ((uint64_t)k << HV_TLB_PAGE_BITS);
+            checks++;
+            if (hv_tlb_ent(&cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1)->read_tag != HV_TLB_INVALID) {
+                printf("  FAIL TLBI by VA in a kernel 2 MB block kept page %d\n", k);
+                failures++;
+            }
+        }
+        cpu.tcr_el1 = saved_tcr, cpu.ttbr1_el1 = saved_ttbr1;
+        hv_tlb_flush(&cpu);
+    }
+
     /* 64 KB granule, 42-bit TTBR0 (levels 2-3): pages and 512 MB blocks. */
     uint64_t r6 = alloc_table();
     cpu.ttbr0_el1 = r6;
@@ -472,6 +541,46 @@ int main(void) {
             }
         }
         hv_knob[HV_K_WALKLOG] = 1;
+    }
+
+    /* ASIDs in TTBR1 (TCR_EL1.A1), as Linux keeps them. Its process switch is: TTBR0 to an empty table, TTBR1 with
+       the next ASID, TTBR0 to the next process's table. The kernel's entries must stay through all of it (they
+       used to go, with every cache, on each TTBR1 write), and a process's own entries come back when it does. */
+    {
+        if (!cpu.pc_state) cpu.pc_state = &m.percpu[0];
+        uint64_t empty = alloc_table(), pa_a = alloc_table(), pb = alloc_table(), kern = alloc_table();
+        host(pa_a)[3] = host(pb)[3] = alloc_table() | 3; /* processes' tables have something in them */
+        cpu.el = 1;
+        cpu.tcr_el1 = 25 | 0u << 14 | 1u << 23 | 5ull << 32 | 1ull << 22 | 25ull << 16 | 2ull << 30; /* 4K, A1, T1SZ 25 */
+        cpu.sctlr_el1 |= 1;
+        cpu.ttbr1_el1 = kern | 7ull << 48;
+        cpu.ttbr0_el1 = pa_a;
+        cpu.user_parked = 0;
+        hv_tlb_flush(&cpu);
+        const uint64_t uva = 0x40400000ull + (5ull << HV_TLB_PAGE_BITS), kva = 0xffffff8000000000ull + (9ull << HV_TLB_PAGE_BITS);
+        HvTlbEntry *ue = hv_tlb_ent(&cpu, (uva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+        HvTlbEntry *ke = hv_tlb_ent(&cpu, (kva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+        ue->read_tag = uva - HV_TLB_ADJ, ue->addend = 0;
+        ke->read_tag = kva - HV_TLB_ADJ, ke->addend = 0;
+        cpu.user_fills[0] = (uint16_t)hv_tlb_code((uva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0), cpu.nuser_fills = 1;
+        cpu.kernel_fills[0] = (uint16_t)hv_tlb_code((kva >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1), cpu.nkernel_fills = 1;
+        const uint32_t msr_ttbr0 = 0xd5182000u | 1, msr_ttbr1 = 0xd5182020u | 1; /* msr ttbr0_el1, x1 / msr ttbr1_el1, x1 */
+        cpu.x[1] = empty, hv_sysreg_msr(&cpu, msr_ttbr0, 0);
+        checks++;
+        if (!cpu.user_parked || ue->read_tag != HV_TLB_INVALID) printf("  FAIL A1: an empty TTBR0 is not parked, or the old process's entry stayed\n"), failures++;
+        cpu.x[1] = kern | 8ull << 48, hv_sysreg_msr(&cpu, msr_ttbr1, 0);
+        cpu.x[1] = pb, hv_sysreg_msr(&cpu, msr_ttbr0, 0);
+        checks++;
+        if (ke->read_tag == HV_TLB_INVALID) printf("  FAIL A1: a process switch dropped a kernel entry\n"), failures++;
+        checks++;
+        if (ue->read_tag != HV_TLB_INVALID || cpu.user_parked) printf("  FAIL A1: the next process sees the last one's entry\n"), failures++;
+        cpu.x[1] = empty, hv_sysreg_msr(&cpu, msr_ttbr0, 0);
+        cpu.x[1] = kern | 7ull << 48, hv_sysreg_msr(&cpu, msr_ttbr1, 0);
+        cpu.x[1] = pa_a, hv_sysreg_msr(&cpu, msr_ttbr0, 0);
+        checks++;
+        if (ue->read_tag != uva - HV_TLB_ADJ) printf("  FAIL A1: the first process's entry did not come back with it\n"), failures++;
+        checks++;
+        if (ke->read_tag == HV_TLB_INVALID) printf("  FAIL A1: switching back dropped a kernel entry\n"), failures++;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

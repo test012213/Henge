@@ -87,6 +87,7 @@ static uint32_t block_flags(HvCpu *cpu) {
     if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
     uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
+    if (!cpu->el && (cpu->mdscr_el1 & 1) && (cpu->pstate_extra & HV_PSTATE_SS)) flags |= HV_BLOCK_STEP;
     return flags;
 }
 
@@ -97,8 +98,8 @@ static uint32_t block_flags(HvCpu *cpu) {
    (m->flush_pending is set: the dispatcher does that, then tries again). */
 #define hash_of hv_block_hash
 #define find hv_block_find
-/* HV_BLOCK_DUMP=file: every 64th (HV_BLOCK_DUMP_EVERY) translated block (guest and host words) for
-   bench/hvdis.py, to see what the translator makes of real code. */
+/* HV_BLOCK_DUMP=file: every 64th (HV_BLOCK_DUMP_EVERY) translated block (guest and host words), to see what the
+   translator makes of real code: per block three 64-bit words (va, guest instructions, host words), then both. */
 static void block_dump(const HvBlock *b, const uint32_t *code) {
     static FILE *f;
     static int on = -1;
@@ -110,7 +111,10 @@ static void block_dump(const HvBlock *b, const uint32_t *code) {
         if (getenv("HV_BLOCK_DUMP_EVERY")) every = (uint32_t)atoi(getenv("HV_BLOCK_DUMP_EVERY"));
         if (!every) every = 1;
     }
-    if (!on || __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED) % every) return;
+    static uint64_t lo, hi = ~0ull; /* HV_BLOCK_DUMP_VA=lo-hi (hex): only blocks at those guest addresses */
+    static int ranged = -1;
+    if (ranged < 0) ranged = getenv("HV_BLOCK_DUMP_VA") && sscanf(getenv("HV_BLOCK_DUMP_VA"), "%llx-%llx", (unsigned long long *)&lo, (unsigned long long *)&hi) == 2;
+    if (!on || b->va < lo || b->va >= hi || __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED) % every) return;
     uint64_t head[3] = {b->va, b->ninsns, 0};
     const uint32_t *w = b->code;
     uint32_t n = hv_translate_last_words();
@@ -281,7 +285,7 @@ static void *fast_resume(HvCpu *cpu) {
     if (off < 0) off = getenv("HV_NO_FAST_RESUME") != NULL;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
-    if (off || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
+    if (off || !m->chain || m->trace || m->log >= 2 || !p || (cpu->mdscr_el1 & 1) || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
         if (m->stats_interval) m->stats.fr_fail[1]++;
@@ -678,12 +682,15 @@ static void print_stats(HvCpu *cpu, int force) {
                     RATE(sync_probe[0]), RATE(sync_probe[1]), RATE(sync_probe[2]), RATE(sync_probe[3]));
             fprintf(stderr, "  at 1 ms the CPU waited for was/s: running %.1f, translating %.1f, in a helper %.1f, waiting for acks %.1f, at the flush barrier %.1f, off a core %.1f\n",
                     RATE(sync_phase[0]), RATE(sync_phase[1]), RATE(sync_phase[2]), RATE(sync_phase[3]), RATE(sync_phase[4]), RATE(sync_phase[5]));
+            fprintf(stderr, "    they last entered a block at (| el):");
+            for (int k = 0; k < 8; k++) fprintf(stderr, " %llx", (unsigned long long)m->stats.sync_pc[k]);
+            fprintf(stderr, "\n");
             (void)l;
         }
         fprintf(stderr, "  light lookups failed/s: odd %.0f, filters full %.0f, no mapping %.0f, no block yet %.0f; walked %.0fK/s\n",
                 RATE(light_fail[0]), RATE(light_fail[1]), RATE(light_fail[2]), RATE(light_fail[3]), RATE(light_walks) / 1e3);
-        fprintf(stderr, "  big user-range TLBIs/s: %.0f TLB only in the range, %.0f with no cached targets to drop; big kernel ranges %.0f\n",
-                RATE(tlb_range_flushes), RATE(range_spared), RATE(kernel_ranges));
+        fprintf(stderr, "  big user-range TLBIs/s: %.0f TLB only in the range, %.0f with no cached targets to drop; big kernel ranges %.0f; kernel tables switched with their common entries kept %.0f\n",
+                RATE(tlb_range_flushes), RATE(range_spared), RATE(kernel_ranges), RATE(kswitches));
         fprintf(stderr, "  whole branch-cache drops/s: user half %.0f, kernel half %.0f, a process's by TLBI ASID %.0f, by a range of 64 MB+ %.0f\n",
                 RATE(ijc_reset_kind[0]), RATE(ijc_reset_kind[1]), RATE(ijc_reset_kind[2]), RATE(ijc_reset_kind[3]));
         fprintf(stderr, "  code changes/s: no cached target into the page %.0f, that VA page's targets dropped %.0f, all dropped %.0f\n",
@@ -947,6 +954,12 @@ static int run_loop(HvCpu *cpu, int one) {
             prev_b = NULL;
             continue;
         }
+        uint32_t epoch = __atomic_load_n(&m->tlb_epoch, __ATOMIC_ACQUIRE);
+        if (epoch != cpu->tlb_epoch_seen) { /* pages were taken from a paged region: nothing is kept of them */
+            hv_tlb_flush(cpu);
+            __atomic_store_n(&cpu->tlb_epoch_seen, epoch, __ATOMIC_RELEASE);
+            pending_chain = NULL;
+        }
         hv_cpu_process_requests(cpu);
         if (cpu->halted) return HV_EXIT_HALT;
         if (cpu->off) {
@@ -975,6 +988,14 @@ static int run_loop(HvCpu *cpu, int one) {
         if (hv_check_interrupts(cpu)) {
             pending_chain = NULL;
             why = 3;
+        }
+        /* Software step at EL0 (MDSCR_EL1.SS), active-pending: the stepped instruction is done, or the return to
+           EL0 came with SPSR.SS clear (after a stepped SVC). The step exception comes before anything else runs. */
+        if (!cpu->el && (cpu->mdscr_el1 & 1) && !(cpu->pstate_extra & HV_PSTATE_SS)) {
+            hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_SOFTSTEP_LOWER << 26 | 1u << 25 | 1u << 24 | 0x22, 0, 0, cpu->pc);
+            pending_chain = NULL;
+            last_reason = HV_EXIT_EXCEPTION;
+            continue;
         }
         if (cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2) {
             if (!m->stop_hook) return HV_EXIT_HALT;
@@ -1033,7 +1054,7 @@ static int run_loop(HvCpu *cpu, int one) {
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
-        if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
+        if (m->chain && !(b->flags & HV_BLOCK_STEP) && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
@@ -1122,7 +1143,10 @@ static int run_loop(HvCpu *cpu, int one) {
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
         hv_enter(cpu, b->code);
 
-        if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
+        if (b->flags & HV_BLOCK_STEP) {
+            /* One instruction ran without an exception: the step is done (active-pending). */
+            if (!cpu->el && cpu->exit_reason != HV_EXIT_EXCEPTION && cpu->pc != b->va) cpu->pstate_extra &= ~HV_PSTATE_SS;
+        } else if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
             pending_chain = (uint64_t *)cpu->last_stub;
             chain_pc = cpu->pc;
             chain_flags = block_flags(cpu); /* the exiting block's state (a block ends where its state changes) */

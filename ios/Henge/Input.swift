@@ -64,6 +64,19 @@ struct KeyboardCatcher: UIViewRepresentable {
         /// Fingers belong to the session (they drive the Mac's trackpad), not to iPadOS's undo/copy/paste bar.
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
+        /// ⌘-Space belongs to iPadOS (Spotlight, or Siri when held): it is taken before the app's presses, and
+        /// asking for priority here only outranks UIKit's own handling of a key, not the system's shortcuts.
+        /// This stays for a setup that does hand the chord over; HardwareKeys has what works without it.
+        private static let superSpace: UIKeyCommand = {
+            let command = UIKeyCommand(input: " ", modifierFlags: .command, action: #selector(KeyListener.sendSuperSpace))
+            command.wantsPriorityOverSystemBehavior = true
+            return command
+        }()
+
+        override var keyCommands: [UIKeyCommand]? { [Self.superSpace] }
+
+        @objc func sendSuperSpace() { HardwareKeys.tap(0x2c) }
+
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             let rest = HardwareKeys.send(presses, down: true)
             if !rest.isEmpty { super.pressesBegan(rest, with: event) }

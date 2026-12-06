@@ -54,7 +54,8 @@ enum InstantResume {
 
     /// Henge is in the background: write the paused Mac out, in case iOS closes Henge. It stays paused.
     static func suspend(_ mac: VirtualMac, ramMB: UInt64, cpus: Int) {
-        guard enabled, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }
+        /* host/snapshot.c knows the virtual Mac's devices only: a Windows or Linux machine is not written out. */
+        guard enabled, mac.isMac, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }
         let path = file(for: mac).path, id = ident(for: mac, ramMB: ramMB, cpus: cpus)
         var task = UIBackgroundTaskIdentifier.invalid
         task = UIApplication.shared.beginBackgroundTask(withName: "Henge save") {

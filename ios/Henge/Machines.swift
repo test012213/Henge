@@ -28,10 +28,36 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
 
+    /// "linux" for a Linux machine (LinuxInstaller.swift): a disk and nothing else, booted from its own
+    /// boot entry. nil for a Mac, as every machine made before Linux was.
+    var system: String?
+    var isLinux: Bool { system == "linux" }
+    /// "windows" for a Windows on Arm machine (WindowsView.swift): a disk, the UEFI firmware's variables and,
+    /// until Windows is installed, the installation disc.
+    var isWindows: Bool { system == "windows" }
+    var isMac: Bool { !isLinux && !isWindows }
+    /// What the machine is, in the session's words.
+    var guestName: String { isWindows ? "Windows" : isLinux ? "Linux" : "Mac" }
+    var theGuest: String { isMac ? "The Mac" : guestName }
+    var theGuests: String { isMac ? "the Mac's" : guestName + "'s" }
+
     var directory: URL { Machines.directory(for: id) }
     var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
     var disk: URL { directory.appendingPathComponent("disk.img") }
     var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
+    /// A Windows machine's: what the UEFI firmware remembers (its boot entries), and the disc Windows is installed from.
+    var vars: URL { directory.appendingPathComponent("vars.fd") }
+    var media: URL { directory.appendingPathComponent("install.iso") }
+    /// The disc with the GPU driver (UTM's guest tools), in the drive when there is no installation disc.
+    var tools: URL { directory.appendingPathComponent("tools.iso") }
+    /// A Windows machine's GPU (EngineTuning.windowsGPU): on unless turned off.
+    var gpu: Bool?
+    /// Windows has the GPU's driver: seen taking the display in a session. The machine then starts with the GPU as
+    /// its only display (the firmware's framebuffer would be a second monitor to Windows).
+    var gpuDriver: Bool?
+    /// A Windows machine's picture takes fingers as a touch screen (TouchScreen) unless this is true: then it is a
+    /// trackpad's surface, as a Mac's is (one finger moves the pointer).
+    var touchAsTrackpad: Bool?
 }
 
 /// How much RAM a Mac gets. The engine first asks the kernel to leave it out of Henge's footprint,
@@ -53,8 +79,9 @@ enum GuestMemory {
 }
 
 /// machine.json in an exported folder (tools/export_ios.sh writes it).
-private struct MachineFile: Codable {
+struct MachineFile: Codable {
     var name: String?
+    var system: String?
     var ecid: UInt64
     var seed: UInt64?
     var ramMB: Int?
@@ -125,7 +152,8 @@ final class Machines: ObservableObject {
                                      ramMB: info.ramMB ?? Device.suggestedRAMGB * 1024, diskBytes: 64 << 30)
                 let os = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 mac.osName = os.isEmpty ? nil : os
-                (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
+                mac.system = info.system
+                (mac.screenWidth, mac.screenHeight) = mac.isWindows ? Device.windowsScreen : mac.isLinux ? Device.linuxScreen : Device.fittingScreen
                 all.append(mac)
                 save()
                 try? fm.removeItem(at: item.appendingPathComponent("restore"))
@@ -314,6 +342,13 @@ final class Machines: ObservableObject {
             return
         }
         all = list.filter { FileManager.default.fileExists(atPath: $0.disk.path) }
+        // Windows machines made when the firmware's 800 x 600 was the only size get the device's.
+        var changed = false
+        for i in all.indices where all[i].isWindows && all[i].screenWidth == 800 {
+            (all[i].screenWidth, all[i].screenHeight) = Device.windowsScreen
+            changed = true
+        }
+        if changed { save() }
     }
 
     private func save() {

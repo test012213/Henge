@@ -58,6 +58,7 @@ static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
     case R(3, 3, 13, 0, 3): return !write;                               /* TPIDRRO_EL0 */
     case R(3, 3, 0, 0, 1): return !write && ((cpu->sctlr_el1 >> 15) & 1); /* CTR_EL0: UCT */
     case R(3, 3, 0, 0, 7): return !write;                                /* DCZID_EL0 */
+    case R(3, 3, 9, 13, 0): return !write;                               /* PMCCNTR_EL0: Windows lets its programs read it (PMUSERENR) */
     case R(3, 3, 14, 0, 0): return !write && (k & 3);                    /* CNTFRQ */
     case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): return !write && (k & 1);       /* CNTPCT */
     case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): return !write && ((k >> 1) & 1); /* CNTVCT */
@@ -146,7 +147,19 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         *v = m->icc_read ? m->icc_read(m, cpu, reg) : 0; /* the GIC locks itself */
         return 0;
     }
-    /* The rest of the ID space reads as zero; so do debug and PMU registers. */
+    /* PMCCNTR_EL0, the PMU's cycle counter. There is no PMU (ID_AA64DFR0), but Windows' boot manager and
+       loader time themselves with it whatever the ID register says, and wait forever on one that stands
+       still: a clock at 100 cycles a timer tick (2.4 GHz). */
+    if (reg == R(3, 3, 9, 13, 0)) {
+        *v = now * 100;
+        return 0;
+    }
+    /* The rest of the ID space reads as zero; so do debug and PMU registers (PMEVCNTRn, PMEVTYPERn and
+       PMCCFILTR are the PMU's in CRn 14). */
+    if ((reg >> 14) == 3 && ((reg >> 11) & 7) == 3 && ((reg >> 7) & 15) == 14 && ((reg >> 3) & 15) >= 8) {
+        *v = 0;
+        return 0;
+    }
     if ((reg >> 14) == 3 && ((reg >> 11) & 7) == 0 && ((reg >> 7) & 15) == 0 && ((reg >> 3) & 15) >= 1) {
         *v = 0;
         return 0;
@@ -201,17 +214,32 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     case R(3, 0, 1, 0, 1): cpu->actlr_el1 = v; return 0;
     case R(3, 0, 1, 0, 2): cpu->cpacr_el1 = v; return 0;
     case R(3, 0, 2, 0, 0): { /* a process switch */
-        uint64_t old = cpu->ttbr0_el1;
+        uint64_t old = cpu->ttbr0_el1, old_key = hv_user_key(cpu);
         cpu->ttbr0_el1 = v;
         if (old != v) cpu->ttbr0_changed_at = mach_absolute_time();
-        hv_tlb_switch_user(cpu, old, v);
-        hv_ijc_switch(cpu);
+        hv_user_park_check(cpu);
+        hv_tlb_switch_user(cpu, old_key, hv_user_key(cpu));
+        /* Parked (Linux between two processes): nothing of a user address space can run or be looked up until TTBR0
+           is set again, so the branch caches keep the identity they have. */
+        if (!cpu->user_parked) hv_ijc_switch(cpu);
         return 0;
     }
     case R(3, 0, 2, 0, 1): { /* TTBR1: rewritten unchanged on context switches; its ASID field only counts with TCR.A1 */
-        uint64_t changed = (cpu->ttbr1_el1 ^ v) & ((cpu->tcr_el1 >> 22) & 1 ? ~0ull : 0x0000ffffffffffffull);
+        int a1 = (cpu->tcr_el1 >> 22) & 1;
+        uint64_t changed = cpu->ttbr1_el1 ^ v, old_key = hv_user_key(cpu);
         cpu->ttbr1_el1 = v;
-        if (changed) cpu->m->stats.flush_why[3]++, hv_tlb_flush(cpu);
+        if (changed & 0x0000ffffffffffffull) { /* other kernel tables */
+            if (!hv_tlb_switch_kernel(cpu, cpu->ttbr1_el1 ^ changed, v)) cpu->m->stats.flush_why[3]++, hv_tlb_flush(cpu);
+            else if (old_key != hv_user_key(cpu)) {
+                hv_tlb_switch_user(cpu, old_key, hv_user_key(cpu));
+                if (!cpu->user_parked) hv_ijc_switch(cpu);
+            }
+        } else if (a1 && changed) {
+            /* Linux's process switch: the ASID, which it keeps here, and the same kernel tables. Kernel entries stay
+               (what they map does not depend on the ASID); the user half changes hands as on a TTBR0 write. */
+            hv_tlb_switch_user(cpu, old_key, hv_user_key(cpu));
+            if (!cpu->user_parked) hv_ijc_switch(cpu);
+        }
         return 0;
     }
     case R(3, 0, 2, 0, 2):
@@ -266,6 +294,7 @@ other:
     }
     /* Debug and PMU registers: ignored. */
     if ((reg >> 14) == 2 || (((reg >> 7) & 15) == 9 && (reg >> 14) == 3)) return 0;
+    if ((reg >> 14) == 3 && ((reg >> 11) & 7) == 3 && ((reg >> 7) & 15) == 14 && ((reg >> 3) & 15) >= 8) return 0;
     /* Apple implementation-defined registers (op0 3, CRn 15): ignored, see read_reg. */
     if ((reg >> 14) == 3 && ((reg >> 7) & 15) == 15) {
         if (m->log) fprintf(stderr, "hengevm: write to implementation-defined S3_%u_C15_C%u_%u ignored\n", (reg >> 11) & 7,
@@ -378,7 +407,12 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
     if (by_va) {
         uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
-        hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
+        /* The guest's page: one of the TLB's, or (a granule bigger than the TLB's pages) several. */
+        int gb = hv_mmu_granule_bits(cpu, va);
+        uint64_t first = gb > HV_TLB_PAGE_BITS ? va & ~((1ull << gb) - 1) : va;
+        uint64_t n = gb > HV_TLB_PAGE_BITS ? 1ull << (gb - HV_TLB_PAGE_BITS) : 1;
+        hv_tlb_drop_kernel_block(cpu, first);
+        for (uint64_t i = 0; i < n; i++) hv_tlb_flush_va_page(cpu, first + (i << HV_TLB_PAGE_BITS), all_asids ? -1 : (int)(xt >> 48));
     } else if (by_asid) {
         hv_tlb_flush_user(cpu);
         hv_tlb_stash_drop(cpu, (int)(xt >> 48));
@@ -501,13 +535,17 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
             /* A small range (RVAE1IS and kin): page by page, the same way. */
             uint64_t npages = 0;
             int by_range = crn == 8 && op1 == 0 && (crm == 2 || crm == 5) && (op2 & 1);
-            if (by_range && ((xt >> 46) & 3) == 2) { /* 16 KB granule, as xnu uses */
+            uint32_t tg = (xt >> 46) & 3;
+            if (by_range && (tg == 1 ? 12 : tg == 2 ? 14 : tg == 3 ? 16 : 0) == HV_TLB_PAGE_BITS) {
+                /* granules the size of the TLB's pages: 16 KB as xnu uses, or Linux's 4 KB */
                 npages = (((xt >> 39) & 31) + 1) << (5 * ((xt >> 44) & 3) + 1);
-                va = (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - 14));
+                va = (uint64_t)((int64_t)((xt & 0x1fffffffffull) << (64 - 37)) >> (64 - 37 - HV_TLB_PAGE_BITS));
                 /* HV_RANGE_DROP=N: ranges up to N pages are done from here too, in one pass (hv_tlbi_drop_remote_range) */
                 if (npages > (hv_knob[HV_K_RANGEDROP] > 32 ? (uint64_t)hv_knob[HV_K_RANGEDROP] : 32)) npages = 0;
             } else if (by_va) {
-                npages = 1;
+                int gb = hv_mmu_granule_bits(cpu, va); /* a granule bigger than the TLB's pages is several of them */
+                if (gb > HV_TLB_PAGE_BITS) va &= ~((1ull << gb) - 1), npages = 1ull << (gb - HV_TLB_PAGE_BITS);
+                else npages = 1;
             }
             uint64_t seq[HV_MAX_CPUS] = {0};
             for (int i = 0; i < m->ncpus; i++) {

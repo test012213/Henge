@@ -20,11 +20,16 @@ import UIKit
 ///   env NAME [VALUE]   set (or unset) an engine environment setting for the next Mac started
 ///   balloon MB         ask the Mac for that much of its memory back (HV_BALLOON set), log what it gave
 ///   snap [NAME]        the Mac's screen (1920x1080) into Documents/NAME.jpg (snap.jpg)
+///   linux-install [NAME]  install Omarchy (LinuxInstaller) as a new Linux machine, and wait until it is done
+///   windows-import FILE  bring in a Windows disk (raw, or .hvsparse) from Documents as a new machine, and wait
+///   tab NAME           show a tab: macs, linux, windows, install, settings
+///   serial TEXT        written to a running Linux machine's serial console, with a newline
 ///   log TEXT           a marker in henge.log
 ///   stop               stop the Mac
 ///   exit               quit Henge
 /// Each command is written to henge.log as it runs, so the log has the timeline.
 enum Autopilot {
+    static let showTab = Notification.Name("henge.autopilot.tab")
     private static let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
     /// Launched for testing: by environment, or by a one-time file (used up here).
@@ -103,8 +108,8 @@ enum Autopilot {
             var px: Int32 = 0, py: Int32 = 0
             let rc = henge_vm_pointer(&px, &py)
             HengeLog.log("autopilot", "pointer \(rc == 0 ? "at \(px), \(py)" : "not known yet")")
-        case "cmd": // "cmd space", "cmd q": the key with Command held
-            if let c = arg == "space" ? " " : arg.first { Keys.chord(125, c) }
+        case "cmd": // "cmd space", "cmd return", "cmd q": the key with Command held
+            if let c = arg == "space" ? " " : arg == "return" ? "\n" : arg.first { Keys.chord(125, c) }
         case "knob":
             let kv = arg.split(separator: " ")
             if kv.count == 2, let value = Int32(kv[1]) {
@@ -158,6 +163,30 @@ enum Autopilot {
             let text = (try? String(contentsOf: out, encoding: .utf8)) ?? ""
             HengeLog.log("autopilot", "tl: \(app.name) returned \(rc) \(why)")
             for line in text.prefix(4000).split(separator: "\n").prefix(40) { HengeLog.log("tl-out", String(line)) }
+        case "linux-install":
+            let installer = LinuxInstaller.shared
+            installer.install(.omarchy, name: arg.isEmpty ? "Omarchy" : arg, ramMB: min(Device.suggestedRAMGB, 4) * 1024)
+            var last = ""
+            while installer.busy {
+                let now = "\(installer.phase) \(installer.received >> 20) MB, unpacked \(Int(installer.unpacked * 100))%"
+                if now != last, Int(Date().timeIntervalSince1970) % 15 == 0 { HengeLog.log("autopilot", now); last = now }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            HengeLog.log("autopilot", "linux-install: \(installer.phase)")
+        case "windows-import":
+            let installer = WindowsInstaller.shared
+            installer.importDisk(docs.appendingPathComponent(arg), ramMB: min(max(Device.suggestedRAMGB, 2), 4) * 1024)
+            var tick = 0
+            while installer.busy {
+                if tick % 15 == 0 { HengeLog.log("autopilot", "windows-import: \(Int(installer.copied * 100))%") }
+                tick += 1
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            HengeLog.log("autopilot", "windows-import: \(installer.failure ?? "done")")
+        case "tab":
+            NotificationCenter.default.post(name: Autopilot.showTab, object: arg.lowercased())
+        case "serial":
+            henge_vm_serial_write(arg + "\n")
         case "log": // already in the log; the wall clock too, to line it up with things measured elsewhere
             HengeLog.log("autopilot", String(format: "at %.3f", Date().timeIntervalSince1970))
         case "stop":

@@ -18,6 +18,7 @@
 #include "virtio_net.h"
 #include "virtio_snd.h"
 #include "virtio_balloon.h"
+#include "virtio_gpu.h"
 
 /* The virtual Mac: QEMU's vmapple memory map and interrupt numbers (hw/vmapple/vmapple.c). */
 #define VMAPPLE_FIRMWARE   0x00100000ull /* 1 MB: the boot ROM */
@@ -65,6 +66,9 @@ typedef struct HvVmapple {
     struct HvPvgLite *pvg;   /* our own graphics device (the Mac replaces it with the framework) */
     HvVirtioBlk *aux_blk, *root_blk;
     HvVirtioNet *net;
+    uint32_t screen_width, screen_height; /* the UEFI board: the display size asked for (devices/virt.c) */
+    int screen_set;   /* the firmware's display driver has been told */
+    int usb_net;      /* the UEFI board: the network card is the xHCI controller's (usb) */
     HvVirtioSnd *snd;
     HvVirtioBalloon *balloon; /* HV_BALLOON=MB (the first target; 0 = none yet) adds it; off by default until tried on a phone */
     HvVirtioInput *keyboard, *mouse;
@@ -78,12 +82,29 @@ typedef struct HvVmapple {
     pthread_t prefault_thread;
     int prefault_started;
     void (*poll)(void);      /* extra device work on the CPU thread each tick (Mac PVG) */
+    /* A Linux guest's display (host/linux_boot.c): a simple-framebuffer in the top of
+       guest RAM, left out of the memory the guest is told about. 0 for macOS. */
+    uint64_t fb_base, fb_size;
+    uint32_t fb_width, fb_height;
+    uint32_t fb_stride;      /* bytes a row; 0: fb_width * 4 */
+    HvVirtioGpu *gpu;        /* Linux's display, drawing into the framebuffer memory (NULL: a simple-framebuffer there) */
+    uint64_t mem_base;       /* where guest RAM starts: VMAPPLE_MEM, or VIRT_MEM on the UEFI board (devices/virt.h) */
+    /* The UEFI board only: */
+    struct HvFwCfg *fwcfg;
+    struct HvHda *hda;       /* its sound card */
+    struct HvNvme *nvme;     /* its disk */
+    struct HvPflash *vars;   /* the firmware's variables */
+    uint8_t *fw_code;        /* the firmware itself, read-only to the guest */
 } HvVmapple;
 
 /* Builds the machine around m and cfg->nr_cpus CPUs (cpus is an array of them). Disks may be NULL (no device then).
    Guest RAM is reserved, not committed: pages are only used once touched. */
 int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpus, uint64_t ram_size, HvDisk *root, HvDisk *aux,
                       const HvCfgParams *cfg, const uint8_t mac[6]);
+/* What the boards share (devices/virt.c is the other one): guest RAM of b->ram_size bytes into b->ram
+   (0, or -1), and the tick that drives every device a board has. */
+int hv_vmapple_alloc_ram(HvVmapple *b);
+uint64_t hv_vmapple_tick(HvMachine *m, HvCpu *cpu);
 /* Copies a boot ROM image into the firmware region. */
 int hv_vmapple_load_rom(HvVmapple *b, const char *path);
 /* CPU reset: EL1, MMU off, interrupts masked, at the start of the ROM. */

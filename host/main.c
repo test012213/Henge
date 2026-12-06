@@ -4,6 +4,8 @@
 /* hengevm: boots the virtual Mac on the macOS host.
    hengevm --rom AVPBooter.vmapple2.bin --disk disk.img --aux auxiliary.bin --ecid N [--seed N] [--ram MB] [--log N] */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
@@ -74,6 +76,7 @@ static void save_now(const char *path, int then_exit) {
     dispatch_semaphore_signal(resume_go);
     fprintf(stderr, "hengevm: save: running on\n");
 }
+static void fb_shot_write(const char *path);
 static uint64_t translate_va;
 
 /* Chained blocks run without returning to the dispatcher; this makes them leave
@@ -258,7 +261,17 @@ static void prof_dump(const char *path) {
 
 /* Walks the pointer to a spot on the screen, watching where the display says
    it is, in small steps as a hand makes: macOS accelerates big ones past the target. */
+static int tablet_x, tablet_y; /* a UEFI guest's pointer, in the tablet's units */
+
 static void pointer_to(int x, int y) {
+    if (board.fwcfg) { /* a tablet: it is wherever it is said to be */
+        HvBootDisplay d;
+        if (hv_vm_boot_display(&d) != 0 || d.width < 2 || d.height < 2) return;
+        tablet_x = x * 32767 / ((int)d.width - 1), tablet_y = y * 32767 / ((int)d.height - 1);
+        hv_vm_pointer_abs(tablet_x, tablet_y, 0, 0);
+        usleep(80000);
+        return;
+    }
     const uint8_t *page = hv_pvg_lite_display_page(board.pvg);
     for (int i = 0; page && i < 1500; i++) {
         uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
@@ -273,6 +286,12 @@ static void pointer_to(int x, int y) {
 }
 
 static void click_here(void) {
+    if (board.fwcfg) {
+        hv_vm_pointer_abs(tablet_x, tablet_y, 1, 0);
+        usleep(120000);
+        hv_vm_pointer_abs(tablet_x, tablet_y, 0, 0);
+        return;
+    }
     hv_virtio_input_send(board.mouse, HV_EV_KEY, HV_BTN_LEFT, 1);
     hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
     usleep(120000);
@@ -281,7 +300,7 @@ static void click_here(void) {
 }
 
 static void key_event(int code, int down) {
-    hv_xhci_key_linux(board.usb, (uint16_t)code, down);
+    hv_vm_key((uint16_t)code, down);
     hv_virtio_input_send(board.keyboard, HV_EV_KEY, (uint16_t)code, down);
     hv_virtio_input_send(board.keyboard, HV_EV_SYN, 0, 0);
 }
@@ -540,7 +559,7 @@ static void both_hook(HvCpu *c) {
 }
 
 /* Debugging: HV_INPUT_FILE=path follows a file of lines, for driving a running guest:
-   "click x y", "move x y", "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
+   "click x y", "rclick x y", "move x y", "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
 static void *input_thread(void *unused) {
     (void)unused;
     FILE *f = fopen(getenv("HV_INPUT_FILE"), "a+");
@@ -559,6 +578,12 @@ static void *input_thread(void *unused) {
         int x, y;
         if (sscanf(line, "click %d %d", &x, &y) == 2) pointer_to(x, y), click_here();
         else if (sscanf(line, "move %d %d", &x, &y) == 2) pointer_to(x, y);
+        else if (sscanf(line, "resize %d %d", &x, &y) == 2) hv_vm_display_wanted((uint32_t)x, (uint32_t)y); /* a UEFI guest's GPU display */
+        else if (sscanf(line, "rclick %d %d", &x, &y) == 2) { /* the right button, as the host UI presses it */
+            pointer_to(x, y);
+            hv_vm_mouse_button(1, 1);
+            hv_vm_mouse_button(1, 0);
+        }
         else if (sscanf(line, "scroll %d %d", &x, &y) == 2) {
             if (y) hv_vm_mouse_wheel(y);
             if (x) hv_vm_mouse_hwheel(x);
@@ -682,6 +707,15 @@ static void *input_thread(void *unused) {
                 uint32_t ms = (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
                 hv_xhci_touch(board.usb, id, phase, px, py, ms);
                 if (phase == 1) hv_xhci_touch_frame(board.usb, ms);
+            }
+        }
+        else if (!strncmp(line, "finger ", 7)) { /* "finger ID 1|0 X Y": a finger on the touch screen, down or moved, or lifted; X and Y in thousandths of the display */
+            int id = 0, down = 0, px = 0, py = 0;
+            if (sscanf(line + 7, "%d %d %d %d", &id, &down, &px, &py) == 4) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                hv_xhci_screen_touch(board.usb, id, down, px * 32767 / 1000, py * 32767 / 1000);
+                hv_xhci_screen_frame(board.usb, (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000));
             }
         }
         else if (!strncmp(line, "tpclick ", 8)) /* "tpclick 1|0": the Magic Trackpad 2's own press (testing) */
@@ -925,11 +959,11 @@ static void *type_thread(void *unused) {
     }
     static const uint16_t keys[3] = {30, 48, 46}; /* a, b, c */
     for (int i = 0; i < 3; i++) {
-        hv_xhci_key_linux(board.usb, keys[i], 1);
+        hv_vm_key(keys[i], 1);
         hv_virtio_input_send(board.keyboard, HV_EV_KEY, keys[i], 1);
         hv_virtio_input_send(board.keyboard, HV_EV_SYN, 0, 0);
         usleep(100000);
-        hv_xhci_key_linux(board.usb, keys[i], 0);
+        hv_vm_key(keys[i], 0);
         hv_virtio_input_send(board.keyboard, HV_EV_KEY, keys[i], 0);
         hv_virtio_input_send(board.keyboard, HV_EV_SYN, 0, 0);
         usleep(700000);
@@ -937,7 +971,7 @@ static void *type_thread(void *unused) {
     for (int i = 0; i < 10; i++) {
         sleep(2);
         fprintf(stderr, "hengevm: typed abc: usb delivered %llu reports, keyboard delivered %llu of 12 events, mouse %llu\n",
-                (unsigned long long)board.usb->delivered, (unsigned long long)board.keyboard->delivered, board.mouse ? (unsigned long long)board.mouse->delivered : 0ull);
+                board.usb ? (unsigned long long)board.usb->delivered : 0ull, (unsigned long long)board.keyboard->delivered, board.mouse ? (unsigned long long)board.mouse->delivered : 0ull);
     }
     return NULL;
 }
@@ -980,6 +1014,38 @@ static void *cpu_thread(void *unused) {
             uint32_t fsc = hv_mmu_access(&cpu, translate_va, HV_ACC_READ, cpu.el, &pa);
             fprintf(stderr, "  translate %llx -> pa %llx (fsc %x)\n", (unsigned long long)translate_va,
                     (unsigned long long)pa, fsc);
+        }
+    }
+    if (getenv("HV_FB_SHOT")) {
+        char last[1024];
+        snprintf(last, sizeof last, "%s.stop.png", getenv("HV_FB_SHOT"));
+        fb_shot_write(last);
+    }
+    if (getenv("HV_BUGCHECK")) {
+        /* Debugging a Windows guest: HV_BUGCHECK=CODE (as on the blue screen's list, 0x13a say; or "all" for the usual
+           ones) looks through guest memory for the kernel's record of the stop, the code and its four parameters as
+           five 64-bit words. */
+        static const uint64_t usual[] = {0x0a, 0x18, 0x19, 0x1a, 0x1e, 0x24, 0x3b, 0x4e, 0x50, 0x7a, 0x7e, 0x7f, 0x8e, 0x9f, 0xbe, 0xc2, 0xc4, 0xc5,
+                                         0xd1, 0xef, 0xf7, 0xfc, 0x101, 0x109, 0x10e, 0x119, 0x133, 0x139, 0x13a, 0x154, 0x15d, 0x162, 0x18b, 0x1c7};
+        const char *want = getenv("HV_BUGCHECK");
+        int all = !strcmp(want, "all");
+        uint64_t one = strtoull(want, NULL, 0);
+        const uint64_t *q = (const uint64_t *)(const void *)board.ram;
+        int shown = 0;
+        for (uint64_t i = 0; i + 5 <= board.ram_size / 8 && shown < 12; i++) {
+            uint64_t code = q[i];
+            if (code == 0 || code > 0x1ff) continue;
+            int match = !all && code == one;
+            for (unsigned k = 0; all && !match && k < sizeof usual / sizeof usual[0]; k++) match = code == usual[k];
+            if (!match || (!q[i + 1] && !q[i + 2] && !q[i + 3] && !q[i + 4])) continue;
+            /* a kernel address among the parameters, and (for "all") the record as KiBugCheckData has it: the same five
+               words again nowhere near, so only take ones whose parameters are not small counters */
+            int kernel = (q[i + 1] >> 44 == 0xfffff) + (q[i + 2] >> 44 == 0xfffff) + (q[i + 3] >> 44 == 0xfffff) + (q[i + 4] >> 44 == 0xfffff);
+            if (kernel < (all ? 2 : 1)) continue;
+            fprintf(stderr, "hengevm: stop %llx at pa %llx: %llx %llx %llx %llx\n", (unsigned long long)code,
+                    (unsigned long long)(board.mem_base + i * 8), (unsigned long long)q[i + 1], (unsigned long long)q[i + 2],
+                    (unsigned long long)q[i + 3], (unsigned long long)q[i + 4]);
+            shown++;
         }
     }
     fprintf(stderr, "\nhengevm: stopped (%s) after %llu blocks, %d translated\n", interrupted ? "interrupted" : reason_name(r),
@@ -1043,7 +1109,10 @@ static void *cpu_thread(void *unused) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "usage: hengevm --rom FILE --disk FILE --aux FILE --ecid N [--seed N] [--ram MB] [--log N] [--trace 1] [--screenshot PNG] [--watch VA] [--stats SECONDS [--profile 1]] [--cpus N] [--window] [--no-pvg] [--no-chain] [--break PC [--break-hits N]] [--dump PA LEN FILE] [--aux-offset BYTES] [--install IPSW] [--serial S] [--model S] [--soc-name S] [--product-name S] [--model-id S]\n");
+    fprintf(stderr, "usage: hengevm --rom FILE --disk FILE --aux FILE --ecid N [--seed N] [--ram MB] [--log N] [--trace 1] [--screenshot PNG] [--watch VA] [--stats SECONDS [--profile 1]] [--cpus N] [--window] [--no-pvg] [--no-chain] [--break PC [--break-hits N]] [--dump PA LEN FILE] [--aux-offset BYTES] [--install IPSW] [--serial S] [--model S] [--soc-name S] [--product-name S] [--model-id S]\n"
+                    "       hengevm --linux KERNEL [--initrd FILE] [--append CMDLINE] [--disk FILE] [--ram MB] [--cpus N] [--window]\n"
+                    "       hengevm --linux-disk --disk FILE [--append-extra ARGS] [--ram MB] [--cpus N] [--window]\n"
+                    "       hengevm --uefi FIRMWARE [--uefi-vars FILE] [--disk FILE] [--cdrom FILE] [--ram MB] [--cpus N]\n");
     exit(2);
 }
 
@@ -1062,8 +1131,60 @@ static void install_progress(int step, double p, void *user) {
     else fprintf(stderr, "hengevm: install: step %d %d%%\n", step, pct);
 }
 
+/* HV_FB_SHOT=PNG (Linux and UEFI guests): the framebuffer, written every 5 s, and once more as PNG.stop.png
+   when the machine stops (what a guest that restarted by itself had on its screen: a Windows stop code). */
+static void fb_shot_write(const char *path) {
+    {
+        HvBootDisplay d;
+        if (hv_vm_boot_display(&d) != 0) return;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate((void *)d.pixels, d.width, d.height, 8, d.stride, cs,
+                                                 kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+        CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL;
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+        CGImageDestinationRef dst = img ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL) : NULL;
+        if (dst) {
+            CGImageDestinationAddImage(dst, img, NULL);
+            CGImageDestinationFinalize(dst);
+            CFRelease(dst);
+        }
+        CFRelease(url);
+        if (img) CGImageRelease(img);
+        if (ctx) CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+    }
+}
+
+static void *fb_shot_thread(void *arg) {
+    for (;;) {
+        sleep(5);
+        fb_shot_write(arg);
+    }
+    return NULL;
+}
+
+/* --linux: the terminal is the guest's serial console. */
+static void *serial_stdin_thread(void *unused) {
+    (void)unused;
+    uint8_t buf[256];
+    ssize_t n;
+    while ((n = read(0, buf, sizeof buf)) > 0)
+        for (size_t at = 0; at < (size_t)n;) {
+            size_t took = hv_vm_serial_input(buf + at, (size_t)n - at);
+            at += took;
+            if (!took) usleep(2000);
+        }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *rom = NULL, *disk_path = NULL, *aux_path = NULL;
+    const char *linux_kernel = NULL, *linux_initrd = NULL, *linux_cmdline = NULL, *linux_extra = NULL;
+    int linux_from_disk = 0;
+    const char *uefi_code = NULL, *uefi_vars = NULL, *cdrom = NULL;
+    unsigned screen_w = 0, screen_h = 0;
+    const char *uefi_gpu = NULL;
+    int gpu_only = 0;
     uint64_t seed = 0, ecid = 0, ram_mb = 4096, aux_offset = 16384;
     const char *install_ipsw = NULL, *resume_path = NULL;
     const char *share_folder = NULL;
@@ -1105,6 +1226,14 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++i], "%ux%u", &w, &h) == 2 && w && h) hv_pvg_lite_set_mode(w, h);
         }
         else if (!strcmp(argv[i], "--disk")) disk_path = argv[++i];
+        else if (!strcmp(argv[i], "--linux")) linux_kernel = argv[++i]; /* a Linux guest: kernel, UKI or zboot image */
+        else if (!strcmp(argv[i], "--linux-disk")) linux_from_disk = 1; /* Linux, from the --disk's own boot entry */
+        else if (!strcmp(argv[i], "--uefi")) uefi_code = argv[++i]; /* a guest started by UEFI firmware (edk2-aarch64-code.fd) */
+        else if (!strcmp(argv[i], "--uefi-vars")) uefi_vars = argv[++i];
+        else if (!strcmp(argv[i], "--cdrom")) cdrom = argv[++i];
+        else if (!strcmp(argv[i], "--append-extra")) linux_extra = argv[++i];
+        else if (!strcmp(argv[i], "--initrd")) linux_initrd = argv[++i];
+        else if (!strcmp(argv[i], "--append")) linux_cmdline = argv[++i];
         else if (!strcmp(argv[i], "--aux")) aux_path = argv[++i];
         else if (!strcmp(argv[i], "--ecid")) ecid = strtoull(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--ram")) ram_mb = strtoull(argv[++i], NULL, 0);
@@ -1112,6 +1241,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--log")) log = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--trace")) trace = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--screenshot")) screenshot = argv[++i];
+        else if (!strcmp(argv[i], "--gpu-only")) gpu_only = atoi(argv[++i]); /* 1, with --gpu: no firmware framebuffer (the guest has the GPU driver) */
+        else if (!strcmp(argv[i], "--gpu")) uefi_gpu = argv[++i]; /* a UEFI guest's GPU: the folder of frameworks (ios/deps/virgl/macos) */
+        else if (!strcmp(argv[i], "--screen")) sscanf(argv[++i], "%ux%u", &screen_w, &screen_h); /* WxH: a UEFI guest's display */
         else if (!strcmp(argv[i], "--watch")) watch = strtoull(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--stats")) stats = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--profile")) profile = atoi(argv[++i]);
@@ -1135,13 +1267,19 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--resume")) resume_path = argv[++i];
         else usage();
     }
-    if (!rom || !disk_path || !aux_path) usage();
+    if (linux_from_disk && !disk_path) usage();
+    if (uefi_code) use_pvg = 0; /* no Apple graphics device on that board */
+    if (!linux_kernel && !linux_from_disk && !uefi_code && (!rom || !disk_path || !aux_path)) usage();
     setvbuf(stderr, NULL, _IONBF, 0);
 
     HvVmConfig vc = {.rom = rom, .disk = disk_path, .aux = aux_path, .aux_offset = aux_offset, .ecid = ecid, .seed = seed,
                      .ram_mb = ram_mb, .ncpus = ncpus, .log = log, .no_net = getenv("HV_NO_NET") != NULL,
                      .installer = install_ipsw != NULL, .serial = serial, .model = model, .soc_name = soc_name,
-                     .product_name = product_name, .model_id = model_id};
+                     .product_name = product_name, .model_id = model_id,
+                     .linux_kernel = linux_kernel, .linux_initrd = linux_initrd, .linux_cmdline = linux_cmdline,
+                     .linux_from_disk = linux_from_disk, .linux_extra = linux_extra,
+                     .uefi_code = uefi_code, .uefi_vars = uefi_vars, .cdrom = cdrom, .uefi_gpu = uefi_gpu, .uefi_gpu_only = gpu_only};
+    if (uefi_code && screen_w && screen_h) vc.fb_width = screen_w, vc.fb_height = screen_h;
     if (getenv("HV_JIT_MB")) vc.jit_bytes = (size_t)atoi(getenv("HV_JIT_MB")) << 20; /* debugging: a small region flushes often */
     hv_prof_register = hv_prof_register_thread;
     char err[256];
@@ -1191,6 +1329,11 @@ int main(int argc, char **argv) {
     if (pvg_on) hv_vm_set_poll(hv_pvg_poll);
     run_args = (RunArgs){brk, brk_hits, dump_pa, dump_len, dump_path};
     /* The CPU runs on its own thread: the graphics framework needs the main queue. */
+    if (linux_kernel || linux_from_disk || uefi_code) {
+        pthread_t st;
+        pthread_create(&st, NULL, serial_stdin_thread, NULL);
+        if (getenv("HV_FB_SHOT")) pthread_create(&st, NULL, fb_shot_thread, getenv("HV_FB_SHOT"));
+    }
     hv_vm_start(0, NULL); /* the other CPUs and the kicker; CPU 0 is cpu_thread, for --break */
     pthread_t t;
     pthread_attr_t attr;

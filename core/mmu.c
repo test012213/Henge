@@ -17,6 +17,11 @@ static int granule_bits(uint32_t tg, int ttbr1) {
     return tg == 2 ? 14 : tg == 1 ? 16 : 12;            /* TG0: 00 4K, 01 64K, 10 16K */
 }
 
+int hv_mmu_granule_bits(const HvCpu *cpu, uint64_t va) {
+    int hi = (va >> 55) & 1;
+    return granule_bits(hi ? (cpu->tcr_el1 >> 30) & 3 : (cpu->tcr_el1 >> 14) & 3, hi);
+}
+
 /* This file is built with -mgeneral-regs-only, and the walk and the TLB fill
    call nothing in libc: hv_tlb_refill runs them from translated code without
    saving the guest's SIMD registers, which libc's memory routines would use. */
@@ -29,7 +34,7 @@ static HvRam *ram_of(HvMachine *m, uint64_t pa) {
 /* A descriptor: RAM, 8 bytes, aligned. Device memory as a page table is not supported. */
 static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
     HvRam *r = ram_of(m, pa);
-    if (!r || pa + 8 - r->pa > r->size) return -1;
+    if (!r || r->page_host || pa + 8 - r->pa > r->size) return -1;
     *out = __atomic_load_n((const uint64_t *)(const void *)(r->host + (pa - r->pa)), __ATOMIC_RELAXED);
     return 0;
 }
@@ -139,6 +144,8 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 
 int hv_tlb_tmajor;
 
+static void kblock_clear(HvPerCpu *p);
+
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
@@ -154,7 +161,49 @@ void hv_tlb_flush(HvCpu *cpu) {
     }
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
+    cpu->nkpriv_fills = 0;
+    cpu->kpriv_exec = 0;
     hv_tlb_stash_drop(cpu, -1);
+    kblock_clear(cpu->pc_state);
+}
+
+/* A write of TTBR1 that names another top-level table. An address under a top-level entry that is the same
+   in both tables is translated by the same lower tables as before, whatever the ASID: its TLB entries and
+   cached branch targets stay right. Windows gives every process a top-level table of its own, user half
+   and kernel half in one page, and the kernel halves differ in a handful of entries (the table's map of
+   itself, the process's own working area, its session): with the whole TLB emptied at each of its tens of
+   thousands of switches a second, the kernel ran on TLB misses. */
+int hv_tlb_switch_kernel(HvCpu *cpu, uint64_t old, uint64_t now) {
+    static int off = -1; /* HV_NO_KSWITCH: a whole flush every time, as before */
+    if (off < 0) off = getenv("HV_NO_KSWITCH") != NULL;
+    HvMachine *m = cpu->m;
+    if (off || !m || hv_mmu_granule_bits(cpu, ~0ull) != 12) return 0;
+    unsigned bits = 64 - (unsigned)((cpu->tcr_el1 >> 16) & 0x3f);
+    if (bits <= 39 || bits > 48) return 0; /* not a walk that starts at level 0 */
+    unsigned n = 1u << (bits - 39);
+    const uint64_t *a = hv_phys_ptr(m, old & OA_MASK & ~1ull, n * 8ull), *b = hv_phys_ptr(m, now & OA_MASK & ~1ull, n * 8ull);
+    if (!a || !b) return 0;
+    /* A table being built or taken apart (a process starting or ending) differs all over: that is a whole
+       flush, and teaches nothing about which entries are a process's own. */
+    unsigned differ = 0;
+    for (unsigned i = 0; i < n; i++) differ += a[i] != b[i];
+    if (differ > 8) return 0;
+    int fresh = 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (a[i] == b[i]) continue;
+        unsigned j = 512 - n + i; /* (va >> 39) & 511 of the addresses under it */
+        if (!(cpu->kpriv[j >> 6] >> (j & 63) & 1)) cpu->kpriv[j >> 6] |= 1ull << (j & 63), fresh = 1;
+    }
+    /* An entry that differs for the first time: what was filled under it is in no list. */
+    if (fresh || cpu->nkpriv_fills > HV_KPRIV_FILLS) return 0;
+    for (uint32_t k = 0; k < cpu->nkpriv_fills; k++) memset(&cpu->tlb[cpu->kpriv_fills[k]], 0x80, sizeof cpu->tlb[0]);
+    cpu->nkpriv_fills = 0;
+    if (cpu->kpriv_exec) {
+        cpu->kpriv_exec = 0;
+        hv_ijc_reset(cpu, 1);
+    }
+    if (m->stats_interval) m->stats.kswitches++;
+    return 1;
 }
 
 /* Clear the tables of one half (user tables are the even flags values, kernel ones odd). */
@@ -169,9 +218,26 @@ static void ijc_clear(HvCpu *cpu, int kernel) {
         memset(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
 }
 
-/* ASIDs live in TTBR0 unless TCR.A1 puts them in TTBR1; then every process looks alike to us. */
+/* ASIDs live in TTBR0 unless TCR.A1 puts them in TTBR1 (Linux). */
 static int current_asid(HvCpu *cpu) {
-    return (cpu->tcr_el1 >> 22) & 1 ? -1 : (int)(cpu->ttbr0_el1 >> 48);
+    return (int)(((cpu->tcr_el1 >> 22) & 1 ? cpu->ttbr1_el1 : cpu->ttbr0_el1) >> 48);
+}
+
+uint64_t hv_user_key(const HvCpu *cpu) {
+    if (!((cpu->tcr_el1 >> 22) & 1)) return cpu->ttbr0_el1;
+    if (cpu->user_parked) return 0;
+    return (cpu->ttbr0_el1 & 0x0000ffffffffffffull) | (cpu->ttbr1_el1 & 0xffff000000000000ull);
+}
+
+void hv_user_park_check(HvCpu *cpu) {
+    cpu->user_parked = 0;
+    if (!((cpu->tcr_el1 >> 22) & 1) || !cpu->m) return;
+    uint64_t bytes = 1ull << hv_mmu_granule_bits(cpu, 0);
+    const uint64_t *t = hv_phys_ptr(cpu->m, cpu->ttbr0_el1 & OA_MASK & ~1ull & ~(bytes - 1), bytes);
+    if (!t) return;
+    for (uint64_t i = 0; i < bytes / 8; i++)
+        if (t[i]) return;
+    cpu->user_parked = 1;
 }
 
 /* ---- the (user id, page) set ---- */
@@ -327,6 +393,8 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         }
 }
 
+static void drop_blocks(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
+
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
@@ -346,6 +414,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         uint64_t pg = tag & 0x00ffffffffffffffull;
         if (pg < lo + len && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
     }
+    drop_blocks(cpu, va, len, -1);
 }
 
 /* A big range of kernel VAs. A full flush here also dropped every process's entries and both halves of the branch
@@ -481,6 +550,156 @@ void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid) {
 }
 
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid);
+static void stash_drop(HvPerCpu *p, int asid);
+
+/* A user block mapping bigger than the TLB's pages was filled from (tlb_fill): remember it, before the entry is
+   made, so a TLBI anywhere in it drops all of it (hv_tlb_drop_blocks; other CPUs read the list too). */
+static void note_block(HvPerCpu *p, uint64_t va, uint64_t size) {
+    int bits = 63 - __builtin_clzll(size);
+    uint64_t key = (va & 0x00ffffffffffffffull & ~(size - 1)) | (uint64_t)bits;
+    uint32_t n = __atomic_load_n(&p->nblock_fills, __ATOMIC_RELAXED);
+    if (n > HV_BLOCK_FILLS) return;
+    for (uint32_t k = 0; k < n; k++)
+        if (p->block_fill[k] == key) return;
+    if (n < HV_BLOCK_FILLS) __atomic_store_n(&p->block_fill[n], key, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->nblock_fills, n + 1, __ATOMIC_SEQ_CST);
+}
+
+/* ---- kernel-half blocks (HvPerCpu.kblock) ---- */
+
+static uint32_t kblock_slot(uint64_t lo) {
+    return (uint32_t)(((lo >> 21) * 0x9e3779b97f4a7c15ull) >> 54) & (HV_KBLOCK_SLOTS - 1);
+}
+
+/* An entry is about to be filled from a kernel block of `size` bytes holding va. */
+static void note_kblock(HvPerCpu *p, uint64_t va, uint64_t size) {
+    if (__atomic_load_n(&p->kblock_unknown, __ATOMIC_RELAXED)) return;
+    int bits = 63 - __builtin_clzll(size);
+    uint64_t lo = va & 0x00ffffffffffffffull, key = (lo & ~(size - 1)) | (uint64_t)bits;
+    if (bits > 21) {
+        uint32_t n = p->nkblock_big;
+        for (uint32_t k = 0; k < n; k++)
+            if (p->kblock_big[k] == key) return;
+        if (n == HV_KBLOCK_BIG) {
+            __atomic_store_n(&p->kblock_unknown, 1, __ATOMIC_SEQ_CST);
+            return;
+        }
+        __atomic_store_n(&p->kblock_big[n], key, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->nkblock_big, n + 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+    uint64_t *slot = &p->kblock[kblock_slot(lo)], cur = *slot;
+    if (cur == key) return;
+    if (cur) {
+        __atomic_store_n(&p->kblock_unknown, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+    __atomic_store_n(slot, key, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->nkblock, p->nkblock + 1, __ATOMIC_SEQ_CST);
+}
+
+/* Whether p's TLB may hold entries from a kernel block holding va: 0 no, 1 yes (*key: which, as recorded),
+   2 not known. Other CPUs ask too (hv_tlbi_drop_remote_va). */
+static int kblock_find(const HvPerCpu *p, uint64_t va, uint64_t *key) {
+    if (__atomic_load_n(&p->kblock_unknown, __ATOMIC_SEQ_CST)) return 2;
+    uint64_t lo = va & 0x00ffffffffffffffull;
+    if (__atomic_load_n(&p->nkblock, __ATOMIC_SEQ_CST)) {
+        uint64_t b = __atomic_load_n(&p->kblock[kblock_slot(lo)], __ATOMIC_SEQ_CST);
+        if (b && lo - (b & ~63ull) < 1ull << (b & 63)) {
+            *key = b;
+            return 1;
+        }
+    }
+    uint32_t n = __atomic_load_n(&p->nkblock_big, __ATOMIC_SEQ_CST);
+    for (uint32_t k = 0; k < n && k < HV_KBLOCK_BIG; k++) {
+        uint64_t b = __atomic_load_n(&p->kblock_big[k], __ATOMIC_RELAXED);
+        if (lo - (b & ~63ull) < 1ull << (b & 63)) {
+            *key = b;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void kblock_clear(HvPerCpu *p) {
+    if (!p || (!p->nkblock && !p->nkblock_big && !p->kblock_unknown)) return;
+    for (uint32_t i = 0; i < HV_KBLOCK_SLOTS; i++) __atomic_store_n(&p->kblock[i], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->nkblock, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->nkblock_big, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->kblock_unknown, 0, __ATOMIC_SEQ_CST);
+}
+
+void hv_tlb_drop_kernel_block(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    uint64_t key = 0;
+    int r = p && ((va >> 55) & 1) ? kblock_find(p, va, &key) : 0;
+    if (!r) return;
+    if (r == 2) { /* every kernel entry; the records start over with it */
+        if (cpu->m) cpu->m->stats.flush_why[6]++;
+        hv_tlb_flush(cpu);
+        return;
+    }
+    uint64_t size = 1ull << (key & 63), base = (key & ~63ull) | 0xff00000000000000ull;
+    hv_tlb_flush_kernel_range(cpu, base, size);
+    /* Nothing is left of it here: forget it, so the next TLBI in those addresses costs one page again. */
+    if ((key & 63) > 21) {
+        uint32_t n = p->nkblock_big;
+        for (uint32_t k = 0; k < n; k++)
+            if (p->kblock_big[k] == key) {
+                __atomic_store_n(&p->kblock_big[k], p->kblock_big[n - 1], __ATOMIC_SEQ_CST);
+                __atomic_store_n(&p->nkblock_big, n - 1, __ATOMIC_SEQ_CST);
+                break;
+            }
+    } else {
+        __atomic_store_n(&p->kblock[kblock_slot(key & ~63ull)], 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&p->nkblock, p->nkblock - 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+/* Whether [va, va + len) overlaps a block p's TLB or stashes may hold entries from (or the list ran over). */
+static int blocks_overlap(const HvPerCpu *p, uint64_t va, uint64_t len) {
+    uint32_t n = __atomic_load_n(&p->nblock_fills, __ATOMIC_SEQ_CST);
+    if (!n || ((va >> 55) & 1)) return 0;
+    if (n > HV_BLOCK_FILLS) return 1;
+    uint64_t lo = va & 0x00ffffffffffffffull, hi = lo + (len ? len : 1);
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t b = __atomic_load_n(&p->block_fill[k], __ATOMIC_RELAXED), base = b & ~63ull, size = 1ull << (b & 63);
+        if (base < hi && base + size > lo) return 1;
+    }
+    return 0;
+}
+
+/* A TLBI of [va, va + len) in user space, done here: a block mapping it overlaps loses every entry made from it,
+   as a hardware TLB holding the block as one entry would (Linux replaces a 2 MB zero page by a real one with one
+   TLBI by VA; entries left for the block's other pages read the zero page while writes went to the new one). */
+static void drop_blocks(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || !blocks_overlap(p, va, len)) return;
+    uint32_t n = __atomic_load_n(&p->nblock_fills, __ATOMIC_SEQ_CST);
+    if (n > HV_BLOCK_FILLS) { /* not known which: every user entry, here and in the stashes */
+        hv_tlb_flush_user(cpu);
+        stash_drop(p, -1);
+        hv_ijc_reset(cpu, 0);
+        __atomic_store_n(&p->nblock_fills, 0, __ATOMIC_SEQ_CST);
+        return;
+    }
+    uint64_t lo = va & 0x00ffffffffffffffull, hi = lo + (len ? len : 1);
+    for (uint32_t k = 0; k < n; k++) {
+        uint64_t b = p->block_fill[k], base = b & ~63ull, size = 1ull << (b & 63);
+        if (base >= hi || base + size <= lo) continue;
+        uint64_t pages = size >> HV_TLB_PAGE_BITS;
+        if (pages > HV_TLB_SIZE) {
+            hv_tlb_flush_user(cpu);
+        } else {
+            for (uint64_t i = 0; i < pages; i++) {
+                uint32_t idx = (uint32_t)((base >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
+                for (int t = 0; t < 3; t++) memset(hv_tlb_ent(cpu, idx, t), 0x80, sizeof(HvTlbEntry));
+            }
+        }
+        stash_drop(p, asid);
+        hv_ijc_drop_range(cpu, base, size, asid);
+    }
+}
 
 void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
@@ -491,6 +710,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
         memset(e, 0x80, sizeof *e);
     }
+    drop_blocks(cpu, va, 1ull << HV_TLB_PAGE_BITS, asid);
 }
 
 /* One page (a TLBI by VA): as hv_tlb_flush_va_asid, but in the stashes only that page's entries go,
@@ -504,6 +724,7 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
         memset(e, 0x80, sizeof *e);
     }
+    drop_blocks(cpu, va, 1ull << HV_TLB_PAGE_BITS, asid);
 }
 
 /* A TLBI by range too big to do page by page in the TLB (which then drops its
@@ -638,13 +859,31 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
     if (!((page_va >> 55) & 1)) {
+        if (cpu->user_parked) return; /* the table was empty when TTBR0 was set: not an address space we keep entries for */
+        if (w->block_size > (1ull << HV_TLB_PAGE_BITS) && cpu->pc_state) note_block(cpu->pc_state, page_va, w->block_size);
         if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
     } else {
+        /* a block, not just a guest page bigger than the TLB's (those a TLBI by VA covers itself) */
+        if (w->block_size > (1ull << HV_TLB_PAGE_BITS) && w->block_size > (1ull << hv_mmu_granule_bits(cpu, va)) && cpu->pc_state)
+            note_kblock(cpu->pc_state, page_va, w->block_size);
         if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
+        unsigned top = (unsigned)(page_va >> 39) & 511;
+        if (cpu->kpriv[top >> 6] >> (top & 63) & 1) { /* under a top-level entry that changes with the process */
+            if (cpu->nkpriv_fills < HV_KPRIV_FILLS) cpu->kpriv_fills[cpu->nkpriv_fills] = (uint16_t)hv_tlb_code(slot, table);
+            if (cpu->nkpriv_fills <= HV_KPRIV_FILLS) cpu->nkpriv_fills++;
+        }
     }
     e->addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
+    if (ram->page_host) { /* a paged region: the page's own place */
+        uint8_t *hp = __atomic_load_n(&ram->page_host[pg], __ATOMIC_ACQUIRE);
+        if (!hp) {
+            memset(e, 0x80, sizeof *e); /* nothing behind it: every access the slow way (reads as ones, keeps nothing) */
+            return;
+        }
+        e->addend = (int64_t)((uint64_t)(uintptr_t)hp - page_va);
+    }
     e->read_tag = w->r ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
     /* Writes to ROM or to pages we translated from take the slow path. */
     e->write_tag = w->w && !ram->readonly && !ram->code_pages[pg] ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
@@ -731,6 +970,9 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
 
 int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     HvPerCpu *p = target->pc_state;
+    if (blocks_overlap(p, va, 1ull << HV_TLB_PAGE_BITS)) return -1; /* a whole block's entries: the target does that */
+    uint64_t kb;
+    if (((va >> 55) & 1) && kblock_find(p, va, &kb)) return -1;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     /* mid-walk: it may be about to fill from the old table, unless the walk is of another page (and not a switch's) */
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, 1)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
@@ -770,6 +1012,11 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
 
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
     HvPerCpu *p = target->pc_state;
+    if (blocks_overlap(p, va, npages << HV_TLB_PAGE_BITS)) return -1;
+    uint64_t kb;
+    if ((va >> 55) & 1)
+        for (uint64_t i = 0; i < npages; i++)
+            if (kblock_find(p, va + (i << HV_TLB_PAGE_BITS), &kb)) return -1;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
     uint32_t c1 = __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST);
@@ -852,7 +1099,8 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
    access (a fault, device memory, a write to a code page, an unusual spot in
    the page). Called by hv_helper_thunk with the guest's SIMD registers live,
    so nothing here may use them (see read_desc). flags: bit 0 write, bits 2..1
-   the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1. */
+   the TLB table (0 EL0 or unprivileged, 1 EL1, 2 EL1 with PAN), bits 8..3 bytes - 1,
+   bit 10 the fast check passes aligned addresses only (LDAR, STLR). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     int write = flags & 1, table = (flags >> 1) & 3;
     uint32_t bytes = ((flags >> 3) & 63) + 1;
@@ -862,6 +1110,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    if ((flags >> 10 & 1) && (va & (bytes - 1))) return 1; /* the same again: Windows' clock stores the time with an STLR at +0x14 */
     HvWalk w;
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
@@ -981,6 +1230,12 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
 
 int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     HvPerCpu *p = cpu->pc_state;
+    /* A cached target in kernel memory that changes with the process (hv_tlb_switch_kernel): the kernel half of
+       the cache goes at the next such switch. */
+    if ((b->va >> 55) & 1) {
+        unsigned top = (unsigned)(b->va >> 39) & 511;
+        if (cpu->kpriv[top >> 6] >> (top & 63) & 1) cpu->kpriv_exec = 1;
+    }
     if (!p) {
         hv_ijc_fill(cpu, b);
         return 1;
@@ -1215,7 +1470,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
     HvTlbStash *s = NULL;
-    if (old && n <= HV_STASH_CAP) {
+    if (old && n && n <= HV_STASH_CAP) {
         for (int i = 0; i < HV_STASHES && !s; i++)
             if (p->stash[i].ttbr0 == old) s = &p->stash[i];
         for (int i = 0; i < HV_STASHES && !s; i++)

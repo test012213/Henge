@@ -22,7 +22,7 @@ static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_
     c[1] = next;
     c[2] = type == 2 ? 20 : 16;
     c[3] = type;
-    c[4] = BAR;
+    c[4] = v->bar;
     memcpy(c + 8, &off, 4);
     memcpy(c + 12, &len, 4);
     if (type == 2) {
@@ -35,6 +35,7 @@ static void reset(HvVirtio *v) {
     v->driver_features = 0;
     v->dfsel = v->gfsel = 0;
     v->status = 0;
+    v->msix_config = 0xffff;
     v->isr = 0;
     v->qsel = 0;
     for (int i = 0; i < v->nq; i++) v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE};
@@ -48,7 +49,9 @@ static uint64_t common_read(HvVirtio *v, uint64_t off) {
     case 0x04: return v->dfsel < 2 ? (uint32_t)(v->features >> (32 * v->dfsel)) : 0;
     case 0x08: return v->gfsel;
     case 0x0c: return v->gfsel < 2 ? (uint32_t)(v->driver_features >> (32 * v->gfsel)) : 0;
-    case 0x10: return 0xffff;                  /* config_msix_vector: no MSI-X */
+    /* config_msix_vector. There is no MSI-X, and "no vector" is what it starts as; but virtio-win's GPU driver
+       writes vector 0 whatever its interrupt is, and gives the device up unless it reads 0 back. */
+    case 0x10: return v->msix_config;
     case 0x12: return v->nq;
     case 0x14: return v->status;
     case 0x15: return v->config_gen;
@@ -75,8 +78,13 @@ static void set64(uint64_t *f, uint64_t off, uint64_t v, unsigned size) {
 
 static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size) {
     HvVirtq *q = v->qsel < v->nq ? &v->q[v->qsel] : NULL;
+    static int log = -1; /* HV_VIRTIO_LOG=ID: a device's set-up by its driver (16 is the GPU) */
+    if (log < 0) log = getenv("HV_VIRTIO_LOG") ? atoi(getenv("HV_VIRTIO_LOG")) : 0;
+    if (log && log == (v->pci.config[2] | v->pci.config[3] << 8) - 0x1040)
+        fprintf(stderr, "virtio %d: common +%#llx = %#llx (%u)\n", log, (unsigned long long)off, (unsigned long long)val, size);
     switch (off) {
     case 0x00: v->dfsel = (uint32_t)val; break;
+    case 0x10: v->msix_config = (uint16_t)val; break;
     case 0x08: v->gfsel = (uint32_t)val; break;
     case 0x0c:
         if (v->gfsel < 2) {
@@ -85,7 +93,10 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         }
         break;
     case 0x14:
-        if ((uint8_t)val == 0) reset(v);
+        if ((uint8_t)val == 0) {
+            reset(v);
+            if (v->was_reset) v->was_reset(v);
+        }
         else v->status = (uint8_t)val;
         break;
     case 0x16: v->qsel = (uint16_t)val; break;
@@ -107,7 +118,7 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
 
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtio *v = d->opaque;
-    if (bar != BAR) return ~0ull;
+    if (bar != v->bar) return ~0ull;
     if (off < ISR) return common_read(v, off);
     if (off < DEVICE) { /* ISR: reading clears it and drops the line */
         uint8_t isr = v->isr;
@@ -131,7 +142,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
 
 static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, unsigned size) {
     HvVirtio *v = d->opaque;
-    if (bar != BAR) return;
+    if (bar != v->bar) return;
     if (off < ISR) {
         common_write(v, off, val, size);
     } else if (off >= DEVICE && off < NOTIFY) {
@@ -151,6 +162,7 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
     v->pci.opaque = v;
     v->pci.bar_read = bar_read;
     v->pci.bar_write = bar_write;
+    v->bar = BAR;
     hv_pci_add_bar(&v->pci, BAR, 0x4000, 1);
     v->pci.config[0x06] |= 0x10;                 /* capability list */
     v->pci.config[0x34] = 0x40;
@@ -159,6 +171,23 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
     add_cap(v, 0x60, 0x70, 4, DEVICE, 0x100);
     add_cap(v, 0x70, 0x00, 2, NOTIFY, NOTIFY_MULT * HV_VIRTQ_MAX);
     reset(v);
+}
+
+void hv_virtio_add_shm(HvVirtio *v, uint8_t id, uint64_t size) {
+    /* The registers move to BAR 2 and the shared memory takes BAR 4, as in QEMU's virtio-gpu with host memory.
+       The other way round EDK2 cannot drive the device: its PCI bus numbers BARs in the order it finds them, a
+       64-bit one counting once, so registers in a BAR after a 64-bit one are not where their capability says. */
+    hv_pci_add_bar(&v->pci, BAR, size, 2);
+    v->bar = 2;
+    hv_pci_add_bar(&v->pci, v->bar, 0x4000, 1);
+    for (int at = 0x40; at <= 0x70; at += 0x10) v->pci.config[at + 4] = v->bar;
+    v->pci.config[0x71] = 0x88;     /* the notify capability (20 bytes at 0x70) leads on to this one */
+    uint8_t *c = v->pci.config + 0x88;
+    c[0] = 0x09, c[1] = 0, c[2] = 24, c[3] = 8; /* VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, a virtio_pci_cap64 */
+    c[4] = BAR, c[5] = id;
+    uint32_t lo = (uint32_t)size, hi = (uint32_t)(size >> 32);
+    memcpy(c + 12, &lo, 4);          /* offset 0 (bytes 8-11 and 16-19), then the length's halves */
+    memcpy(c + 20, &hi, 4);
 }
 
 void hv_virtio_interrupt(HvVirtio *v) {

@@ -9,6 +9,8 @@ struct SessionView: View {
     let close: () -> Void
 
     @StateObject private var display = DisplayRouter()
+    @ObservedObject private var sticky = StickyKeys.shared
+    @ObservedObject private var shortcuts = LinuxShortcuts.shared
     @State private var error: String?
     @State private var state: Int32 = 0
     @State private var bootAttempt = 0
@@ -46,6 +48,11 @@ struct SessionView: View {
     @State private var map: UIImage?
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var helperRunning = false
+    /// A Windows machine with its GPU driver: the session's size in points, the display size last asked of
+    /// Windows for it, and the shape of the picture Windows shows.
+    @State private var area = CGSize.zero
+    @State private var wanted = CGSize.zero
+    @State private var guestAspect: CGFloat?
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
 
@@ -56,17 +63,18 @@ struct SessionView: View {
             let full = CGSize(width: geo.size.width + insets.leading + insets.trailing,
                               height: geo.size.height + insets.top + insets.bottom)
             let landscape = full.width > full.height
-            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: mac.aspect)
+            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: guestAspect ?? mac.aspect)
             ZStack(alignment: .topLeading) {
+                Color.clear.onAppear { area = full }.onChange(of: full) { area = $0 }
                 (landscape || zoomed ? Color.black : Desk.page)
                 // One view in every layout: it holds the layer the engine draws into.
-                BootDisplay(display: display, role: .device)
+                BootDisplay(display: display, role: .device, logo: mac.isWindows ? "pc" : "apple.logo")
                     .opacity(display.isExternal ? 0 : 1)
                     .overlay {
                         if display.isExternal && state != 2 {
                             VStack(spacing: 8) {
                                 Image(systemName: "display").font(.largeTitle)
-                                Text("Mac on external display").font(.headline)
+                                Text("\(mac.guestName) on external display").font(.headline)
                                 Text("Use the trackpad, keyboard or a connected mouse.")
                                     .font(.subheadline)
                             }
@@ -85,9 +93,16 @@ struct SessionView: View {
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
                 if state != 2 {
-                    Trackpad()
-                        .frame(width: layout.touch.width, height: layout.touch.height)
-                        .position(x: layout.touch.midX, y: layout.touch.midY)
+                    if mac.isWindows && mac.touchAsTrackpad != true && !display.isExternal {
+                        // Windows takes the fingers on its picture as a touch screen's: where they are.
+                        TouchScreen()
+                            .frame(width: layout.screen.width, height: layout.screen.height)
+                            .position(x: layout.screen.midX, y: layout.screen.midY)
+                    } else {
+                        Trackpad()
+                            .frame(width: layout.touch.width, height: layout.touch.height)
+                            .position(x: layout.touch.midX, y: layout.touch.midY)
+                    }
                     if inputMode == .volumeButtons && volumeMode == .intercept {
                         // The capture interaction must live in the SwiftUI hierarchy to receive
                         // the volume-button events; it passes touches through to the trackpad.
@@ -101,7 +116,7 @@ struct SessionView: View {
                         floatingControls(layout)
                     }
                     if pointerRefused && !showRevealHint {
-                        Label("Make Henge full screen to use the trackpad or mouse as the Mac's", systemImage: "cursorarrow.rays")
+                        Label("Make Henge full screen to use the trackpad or mouse as \(mac.theGuests)", systemImage: "cursorarrow.rays")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18).padding(.vertical, 12)
@@ -135,7 +150,7 @@ struct SessionView: View {
                 }
                 if state == 2 {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
-                                   start: { bootAttempt += 1 }, close: close)
+                                   guest: mac.guestName, start: { bootAttempt += 1 }, close: close)
                         .frame(width: min(layout.touch.width - 32, 360))
                         .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
                 }
@@ -168,7 +183,7 @@ struct SessionView: View {
         .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Shut Down", role: .destructive) { finish() }
         } message: {
-            Text("This turns the Mac off at once. Anything not saved on it is lost.")
+            Text("This turns \(mac.isMac ? "the Mac" : "the machine") off at once. Anything not saved on it is lost.")
         }
         .onChange(of: zoomed) { on in
             zoomFollowing?.cancel()
@@ -195,6 +210,7 @@ struct SessionView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            HardwareKeys.start(linux: mac.isLinux)
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
         }
@@ -292,6 +308,10 @@ struct SessionView: View {
                 Spacer()
                 tool("keyboard", "Keyboard") { typing = true }
                 Spacer()
+                if mac.isLinux {
+                    superTool(tint: Desk.text)
+                    Spacer()
+                }
                 pasteTool
                 Spacer()
                 tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
@@ -378,6 +398,31 @@ struct SessionView: View {
         .accessibilityLabel(label)
     }
 
+    /// A Linux desktop's key chords, for a touch screen and for a keyboard whose ⌘-Space iPadOS keeps: the user's
+    /// own list (LinuxShortcuts). A tap sends the first, and holding the button offers them all. Super held stays
+    /// down until the next key or click, as the keyboard row's ⌘ does.
+    private func superTool(tint: Color) -> some View {
+        Menu {
+            ForEach(shortcuts.all) { s in
+                Button(s.name.trimmingCharacters(in: .whitespaces).isEmpty ? s.chord : "\(s.name) (\(s.chord))") { s.send() }
+            }
+            Divider()
+            Button(sticky.down.contains(Keys.command) ? "Let Go of Super" : "Hold Super for the Next Key") {
+                sticky.toggle(Keys.command)
+            }
+            Button("Edit Shortcuts…") { showDetails = true }
+        } label: {
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(sticky.down.contains(Keys.command) ? Desk.accentLight : tint)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        } primaryAction: {
+            if let first = shortcuts.all.first { first.send() } else { showDetails = true }
+        }
+        .accessibilityLabel(shortcuts.all.first?.title ?? "Shortcuts")
+    }
+
     // MARK: Filling the phone
 
     @ViewBuilder private func floatingControls(_ layout: Layout) -> some View {
@@ -386,6 +431,7 @@ struct SessionView: View {
         let pill = HStack(spacing: 4) {
             tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
             tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
+            if mac.isLinux { superTool(tint: .white) }
             pasteTool
             tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
             tool("info.circle", "Details", tint: .white) { showDetails = true }
@@ -460,7 +506,7 @@ struct SessionView: View {
 
     private func errorCard(_ text: String, _ layout: Layout) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("This Mac could not start").font(.system(size: 17, weight: .semibold))
+            Text(mac.isMac ? "This Mac could not start" : "This machine could not start").font(.system(size: 17, weight: .semibold))
             Text(text).font(.system(size: 14)).foregroundStyle(Desk.dim)
             Button("Close") { close() }.font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
         }
@@ -473,7 +519,7 @@ struct SessionView: View {
     private var phase: String {
         switch state {
         case 0: return error == nil ? "Starting…" : "Not started"
-        case 1: return userCode ? "macOS is running" : "Booting"
+        case 1: return userCode ? "\(mac.isMac ? "macOS" : mac.guestName) is running" : "Booting"
         case 3: return "Finishing shutdown…"
         default: return "Stopped (\(String(cString: henge_vm_exit_reason())))"
         }
@@ -493,7 +539,7 @@ struct SessionView: View {
                     Toggle("Color matching", isOn: $matchScreenColors)
                     LabeledContent("Brightness", value: "\(Int(screenBrightness * 100))%")
                     Slider(value: $screenBrightness, in: 0.4...1)
-                    Text("Brightness dims only the Mac's screen.")
+                    Text("Brightness dims only \(mac.theGuests) screen.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Pointer") {
@@ -506,9 +552,54 @@ struct SessionView: View {
                     Toggle("Sharp edges", isOn: $sharpCursor)
                     LabeledContent("Scroll speed", value: String(format: "%.1f×", scrollSpeed))
                     Slider(value: $scrollSpeed, in: 0.1...1.5)
-                    Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
+                    Text("\(mac.theGuest) supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                if mac.isWindows {
+                Section("Windows Setup") {
+                    Button("Type the Requirements Commands") {
+                        showDetails = false
+                        Task {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            await WindowsSetup.type(WindowsSetup.requirements)
+                        }
+                    }
+                    Button("Type the No Network Command") {
+                        showDetails = false
+                        Task {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            await WindowsSetup.type(WindowsSetup.noNetwork)
+                        }
+                    }
+                    Text("Windows 11's Setup refuses a machine without a TPM and Secure Boot. At Setup's first page (the language), tap the first button: it presses Shift-F10 for a command prompt and types the registry settings that let Setup go on. The second, at the first page after Windows restarts (the country), types oobe\\bypassnro: Windows restarts and then offers \"I don't have internet\", for an account without a Microsoft sign-in.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                }
+                if mac.isWindows {
+                Section("GPU Driver") {
+                    Button("Type the GPU Driver Command") {
+                        showDetails = false
+                        Task {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            await WindowsSetup.typeHere(WindowsSetup.gpuDriver)
+                        }
+                    }
+                    Text("Windows draws with the emulated CPUs until it has a driver for this machine's GPU: UTM's Direct3D 11 driver (viogpu3d, experimental). Download the driver disc in the machine's settings (Windows tab) and start the machine; in Windows open Terminal or Command Prompt as administrator, tap this, and press Return. The screen changes over when the driver starts. It installs from drive D:.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Larger Screen") {
+                    Button("Type the Larger Screen Command") {
+                        showDetails = false
+                        Task {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            await WindowsSetup.typeHere(WindowsSetup.largerScreen)
+                        }
+                    }
+                    Text("Only for a screen that stays at 800 × 600 whatever is chosen: the machine's screen (its settings, on the Windows tab) is the largest size Windows offers in Settings, System, Display, and choosing it there is all it takes. If Windows offers nothing larger, open Terminal or Command Prompt as administrator, tap this, and restart Windows.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                }
+                if mac.isMac {
                 Section("Sharing") {
                     LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
                     if !helperRunning {
@@ -542,6 +633,9 @@ struct SessionView: View {
                     }
                     Text("Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper go. Open Terminal on the Mac, tap the button and press Return, then log out and back in. Also turn on Reduce Motion and Reduce Transparency in the Mac's System Settings, Accessibility. Undo puts it back, apart from the wallpaper. Needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                } else {
+                    LinuxShortcutsSection()
                 }
                 Section("Log") {
                     VStack(alignment: .leading, spacing: 1) {
@@ -582,6 +676,8 @@ struct SessionView: View {
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false
+        wanted = .zero
+        guestAspect = nil
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -591,7 +687,7 @@ struct SessionView: View {
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard ram >= 1024 else {
-            error = "There is not room for this Mac's memory: it needs a few GB of free storage."
+            error = "There is not room for this \(mac.isMac ? "Mac" : "machine")'s memory: it needs a few GB of free storage."
             return
         }
         var buffer = [CChar](repeating: 0, count: 256)
@@ -605,7 +701,7 @@ struct SessionView: View {
             henge_vm_set_display_mm(0, 0)
         }
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
-        if mac.reportHostIdentity == true {
+        if mac.isMac, mac.reportHostIdentity == true {
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
             henge_vm_set_identity(Device.chipName, Device.marketingName,
                                   mac.reportHostModelID == true ? modelID : nil)
@@ -614,21 +710,44 @@ struct SessionView: View {
             henge_vm_set_identity(nil, nil, nil)
         }
         var rc: Int32 = -1
-        if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
-            HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
-            let t0 = Date()
-            rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
-                                 InstantResume.file(for: mac).path, InstantResume.ident(for: mac, ramMB: ram, cpus: cpus), &buffer, buffer.count)
-            if rc == 0 {
-                HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
-            } else {
-                HengeLog.log("resume", "could not resume (\(String(cString: buffer))); starting it from cold")
-                buffer = [CChar](repeating: 0, count: 256)
+        let media = mac.isWindows && FileManager.default.fileExists(atPath: mac.media.path)
+        if mac.isWindows {
+            // UEFI firmware, which starts Windows' boot manager from the disk, or Setup from the disc while the
+            // disk has nothing to start.
+            guard let firmware = WindowsFirmware.path() else {
+                error = WindowsFirmware.missing
+                return
             }
-        }
-        InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
-        if rc != 0 {
-            rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
+            // In the drive: the installation disc, or else the disc with the GPU driver.
+            let tools = FileManager.default.fileExists(atPath: mac.tools.path)
+            let disc = media ? mac.media.path : tools ? mac.tools.path : nil
+            let gpu = mac.gpu == false ? nil : EngineTuning.windowsGPU
+            HengeLog.log("session", "Windows: disc \(disc.map { ($0 as NSString).lastPathComponent } ?? "none"), GPU \(gpu == nil ? "off" : "on")")
+            let gpuOnly = gpu != nil && mac.gpuDriver == true
+            rc = henge_vm_boot_uefi(firmware, mac.vars.path, mac.disk.path, disc, ram, Int32(cpus),
+                                    UInt32(mac.screen.width), UInt32(mac.screen.height), gpu, gpuOnly ? 1 : 0, &buffer, buffer.count)
+        } else if mac.isLinux {
+            // The disk's own boot entry (host/linux_disk.c). Under emulation udev takes minutes over its first
+            // pass, longer than systemd's 90 s wait for a disk: that would drop Omarchy into its emergency shell.
+            rc = henge_vm_boot_linux(mac.disk.path, ram, Int32(cpus), UInt32(mac.screen.width), UInt32(mac.screen.height),
+                                     "systemd.default_device_timeout_sec=900", &buffer, buffer.count)
+        } else {
+            if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
+                HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
+                let t0 = Date()
+                rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
+                                     InstantResume.file(for: mac).path, InstantResume.ident(for: mac, ramMB: ram, cpus: cpus), &buffer, buffer.count)
+                if rc == 0 {
+                    HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
+                } else {
+                    HengeLog.log("resume", "could not resume (\(String(cString: buffer))); starting it from cold")
+                    buffer = [CChar](repeating: 0, count: 256)
+                }
+            }
+            InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
+            if rc != 0 {
+                rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
+            }
         }
         if rc != 0 {
             error = String(cString: buffer)
@@ -688,7 +807,32 @@ struct SessionView: View {
                 lastGPUFrames = gpuFrames
                 JITBootstrap.releaseLingeringDebugger()
             }
-            if tick == 60 && !stillWallpaperTipShown { // about when the desktop is up after a login
+            // A disc started by the firmware asks for a key ("Press any key to boot from CD or DVD") and gives up
+            // after a few seconds. The firmware only gets to the disc when the disk has nothing to start.
+            if media && tick < 40 { Keys.press(28) }
+            if mac.isWindows {
+                // The picture's shape, whatever size Windows is at; and with the GPU driver, the size this session
+                // would like: the machine's width, in the shape of the room there is for it.
+                var gw: UInt32 = 0, gh: UInt32 = 0
+                if henge_vm_display_size(&gw, &gh) == 0, gw > 0, gh > 0 { guestAspect = CGFloat(gw) / CGFloat(gh) }
+                if henge_vm_gpu_driver_active() != 0, area.width > 0, area.height > 0 {
+                    let room = area.width > area.height ? area : CGSize(width: area.width, height: area.width * 3 / 4)
+                    let width = CGFloat(mac.screen.width)
+                    let want = CGSize(width: width, height: (width * room.height / room.width / 8).rounded() * 8)
+                    if want != wanted {
+                        wanted = want
+                        henge_vm_display_wanted(UInt32(want.width), UInt32(want.height))
+                        HengeLog.log("session", "asking Windows for a \(Int(want.width))x\(Int(want.height)) screen")
+                    }
+                }
+            }
+            if mac.isWindows && tick % 5 == 0 && henge_vm_gpu_driver_active() != 0,
+               var seen = Machines.shared.all.first(where: { $0.id == mac.id }), seen.gpuDriver != true {
+                seen.gpuDriver = true
+                Machines.shared.update(seen)
+                HengeLog.log("session", "Windows' GPU driver has the display: the machine starts with the GPU alone from now on")
+            }
+            if tick == 60 && !stillWallpaperTipShown && mac.isMac { // about when the desktop is up after a login
                 stillWallpaperTipShown = true
                 showWallpaperTip = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
